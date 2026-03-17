@@ -22,9 +22,13 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 150
     env:
-      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      PROJECT_VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      PROJECT_VCPKG_INSTALLED_ROOT: ${{ github.workspace }}\vcpkg_installed
       VCPKG_DEFAULT_TRIPLET: x64-windows-static-md
       VCPKG_DISABLE_METRICS: 1
+      VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
+      CARGO_HOME: ${{ github.workspace }}\.cargo-home
+      LIBDOVI_CARGO_TARGET_DIR: ${{ github.workspace }}\.cargo-target\libdovi
 
     steps:
       - name: Checkout workflow repository
@@ -38,6 +42,13 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Prepare local tool paths
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:CARGO_HOME\bin" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:PROJECT_VCPKG_INSTALLED_ROOT" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:LIBDOVI_CARGO_TARGET_DIR" | Out-Null
+          "$env:CARGO_HOME\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -47,10 +58,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install meson ninja
-
-      - name: Install cargo-c
-        run: |
-          cargo install cargo-c --locked
 
       - name: Resolve latest libplacebo release
         id: libplacebo_release
@@ -112,29 +119,71 @@ jobs:
           path: vcpkg
           fetch-depth: 1
 
+      - name: Restore Rust cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}\bin
+            ${{ env.CARGO_HOME }}\registry
+            ${{ env.CARGO_HOME }}\git
+            ${{ env.LIBDOVI_CARGO_TARGET_DIR }}
+          key: rust-windows-2022-libdovi-${{ steps.libdovi_release.outputs.tag }}-${{ hashFiles('libdovi-src/dolby_vision/Cargo.lock', '.github/workflows/build-libplacebo-windows-shared.yml') }}
+          restore-keys: |
+            rust-windows-2022-libdovi-${{ steps.libdovi_release.outputs.tag }}-
+            rust-windows-2022-libdovi-
+
+      - name: Restore vcpkg downloads cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PROJECT_VCPKG_ROOT }}\downloads
+          key: vcpkg-downloads-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-downloads-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-
+            vcpkg-downloads-windows-2022-
+
       - name: Bootstrap vcpkg
         run: |
-          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          & "$env:PROJECT_VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
 
       - name: Install vcpkg dependencies
         run: |
-          & "$env:VCPKG_ROOT\vcpkg.exe" install `
+          & "$env:PROJECT_VCPKG_ROOT\vcpkg.exe" install `
             --triplet "$env:VCPKG_DEFAULT_TRIPLET" `
             --clean-after-build `
-            --x-manifest-root "$env:GITHUB_WORKSPACE"
+            --x-manifest-root "$env:GITHUB_WORKSPACE" `
+            --x-install-root "$env:PROJECT_VCPKG_INSTALLED_ROOT"
+
+      - name: Install cargo-c
+        run: |
+          if (-not (Get-Command cargo-cinstall -ErrorAction SilentlyContinue)) {
+            cargo install cargo-c --locked
+          } else {
+            cargo cinstall --version
+          }
 
       - name: Build and package libplacebo
         run: |
           & "$env:GITHUB_WORKSPACE\scripts\build-libplacebo.ps1" `
             -SourceDir "$env:GITHUB_WORKSPACE\libplacebo-src" `
             -LibdoviSourceDir "$env:GITHUB_WORKSPACE\libdovi-src" `
+            -LibdoviCargoTargetDir "$env:LIBDOVI_CARGO_TARGET_DIR" `
             -BuildDir "$env:GITHUB_WORKSPACE\out\build" `
             -InstallDir "$env:GITHUB_WORKSPACE\out\install" `
             -ArtifactsDir "$env:GITHUB_WORKSPACE\out\artifacts" `
-            -VcpkgRoot "$env:VCPKG_ROOT" `
+            -VcpkgRoot "$env:PROJECT_VCPKG_ROOT" `
+            -VcpkgInstalledRoot "$env:PROJECT_VCPKG_INSTALLED_ROOT" `
             -Triplet "$env:VCPKG_DEFAULT_TRIPLET" `
             -ReleaseTag "${{ steps.libplacebo_release.outputs.tag }}" `
             -ReleaseDate "${{ steps.libplacebo_release.outputs.published_at }}"
+
+      - name: Print version report
+        run: |
+          Get-Content "$env:GITHUB_WORKSPACE\out\artifacts\dependency-versions.txt"
+          @"
+          ```text
+          $(Get-Content "$env:GITHUB_WORKSPACE\out\artifacts\dependency-versions.txt" -Raw)
+          ```
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload binary zip
         uses: actions/upload-artifact@v4
@@ -155,6 +204,13 @@ jobs:
         with:
           name: libplacebo-demo-config
           path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-demo-config.zip
+          if-no-files-found: error
+
+      - name: Upload version report
+        uses: actions/upload-artifact@v4
+        with:
+          name: libplacebo-version-report
+          path: out/artifacts/dependency-versions.txt
           if-no-files-found: error
 
       - name: Upload meson logs on failure

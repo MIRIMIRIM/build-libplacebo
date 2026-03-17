@@ -3,6 +3,7 @@ param(
     [string]$SourceDir,
 
     [string]$LibdoviSourceDir = "",
+    [string]$LibdoviCargoTargetDir = "",
 
     [Parameter(Mandatory = $true)]
     [string]$BuildDir,
@@ -15,6 +16,9 @@ param(
 
     [Parameter(Mandatory = $true)]
     [string]$VcpkgRoot,
+
+    [Parameter(Mandatory = $true)]
+    [string]$VcpkgInstalledRoot,
 
     [Parameter(Mandatory = $true)]
     [string]$ReleaseTag,
@@ -117,10 +121,95 @@ function Write-PkgConfigAlias {
     Set-Content -Path $DestinationPc -Value $content
 }
 
+function Get-CommandVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @("--version")
+    )
+
+    try {
+        return ((& $FilePath @Arguments) | Select-Object -First 1)
+    } catch {
+        return "unavailable"
+    }
+}
+
+function Get-GitValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+
+    try {
+        return ((git -C $WorkingDirectory @Arguments) | Select-Object -First 1)
+    } catch {
+        return "unavailable"
+    }
+}
+
+function Get-PkgConfigVersion {
+    param([Parameter(Mandatory = $true)][string]$PackageName)
+
+    try {
+        return ((& $pkgConfExe --modversion $PackageName 2>$null) | Select-Object -First 1)
+    } catch {
+        return ""
+    }
+}
+
+function Get-VcpkgPortVersion {
+    param([Parameter(Mandatory = $true)][string]$PortName)
+
+    $manifest = Join-Path $VcpkgRoot "ports\$PortName\vcpkg.json"
+    if (-not (Test-Path $manifest)) {
+        return "unknown"
+    }
+
+    $json = Get-Content -Path $manifest -Raw | ConvertFrom-Json
+    $version = $null
+    foreach ($property in @("version", "version-semver", "version-date", "version-string")) {
+        if ($null -ne $json.$property -and $json.$property -ne "") {
+            $version = [string]$json.$property
+            break
+        }
+    }
+
+    if ($null -eq $version -or $version -eq "") {
+        $version = "unknown"
+    }
+
+    if ($null -ne $json."port-version" -and [int]$json."port-version" -gt 0) {
+        $version = "$version#$( [string]$json.'port-version' )"
+    }
+
+    return $version
+}
+
+function Get-DependencyVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [string]$PkgConfigName = "",
+        [string]$VcpkgPortName = ""
+    )
+
+    if ($PkgConfigName -ne "") {
+        $pkgVersion = Get-PkgConfigVersion $PkgConfigName
+        if ($pkgVersion) {
+            return "${Label}: $pkgVersion (pkg-config: $PkgConfigName)"
+        }
+    }
+
+    if ($VcpkgPortName -ne "") {
+        return "${Label}: $(Get-VcpkgPortVersion $VcpkgPortName) (vcpkg port: $VcpkgPortName)"
+    }
+
+    return "${Label}: unknown"
+}
+
 $workspaceRoot = Split-Path -Parent $PSScriptRoot
 $demoConfigSource = Join-Path $workspaceRoot "demo-config"
 
-$vcpkgInstalledDir = Join-Path $VcpkgRoot "installed\$Triplet"
+$vcpkgInstalledDir = Join-Path $VcpkgInstalledRoot $Triplet
 $pkgConfExe = Join-Path $vcpkgInstalledDir "tools\pkgconf\pkgconf.exe"
 $releasePkgConfigDir = Join-Path $vcpkgInstalledDir "lib\pkgconfig"
 $sharePkgConfigDir = Join-Path $vcpkgInstalledDir "share\pkgconfig"
@@ -145,13 +234,21 @@ if ($LibdoviSourceDir -ne "") {
         throw "libdovi Cargo manifest was not found: $libdoviManifest"
     }
 
+    $cargoArgs = @(
+        "cinstall",
+        "--manifest-path", $libdoviManifest,
+        "--release",
+        "--features", "capi",
+        "--library-type", "staticlib",
+        "--prefix", $vcpkgInstalledDir
+    )
+
+    if ($LibdoviCargoTargetDir -ne "") {
+        $cargoArgs += @("--target-dir", $LibdoviCargoTargetDir)
+    }
+
     Write-Host "Installing libdovi from $LibdoviSourceDir"
-    & cargo cinstall `
-        --manifest-path $libdoviManifest `
-        --release `
-        --features capi `
-        --library-type staticlib `
-        --prefix $vcpkgInstalledDir
+    & cargo @cargoArgs
 }
 
 Write-PkgConfigAlias `
@@ -273,11 +370,60 @@ foreach ($demoName in $demoNames) {
 Copy-PreserveRelative -BaseDir $BuildDir -Filter "*.pdb" -DestinationRoot $debugRoot
 Copy-PreserveRelative -BaseDir (Join-Path $vcpkgInstalledDir "bin") -Filter "*.pdb" -DestinationRoot (Join-Path $debugRoot "runtime")
 if ($LibdoviSourceDir -ne "") {
-    Copy-PreserveRelative -BaseDir (Join-Path $LibdoviSourceDir "target\release") -Filter "*.pdb" -DestinationRoot (Join-Path $debugRoot "libdovi")
+    $libdoviPdbRoot = if ($LibdoviCargoTargetDir -ne "") { Join-Path $LibdoviCargoTargetDir "release" } else { Join-Path $LibdoviSourceDir "target\release" }
+    Copy-PreserveRelative -BaseDir $libdoviPdbRoot -Filter "*.pdb" -DestinationRoot (Join-Path $debugRoot "libdovi")
 }
 Copy-IfExists `
     -From (Join-Path $BuildDir "meson-logs\meson-log.txt") `
     -To (Join-Path $debugRoot "logs\meson-log.txt") | Out-Null
+
+$versionReportPath = Join-Path $ArtifactsDir "dependency-versions.txt"
+$versionLines = @(
+    "libplacebo tag: $ReleaseTag",
+    "libplacebo release date: $ReleaseDate",
+    "libplacebo commit: $(Get-GitValue -WorkingDirectory $SourceDir -Arguments @('rev-parse', 'HEAD'))",
+    "libdovi tag: $(if ($LibdoviSourceDir -ne '') { Get-GitValue -WorkingDirectory $LibdoviSourceDir -Arguments @('describe', '--tags', '--exact-match') } else { 'disabled' })",
+    "libdovi commit: $(if ($LibdoviSourceDir -ne '') { Get-GitValue -WorkingDirectory $LibdoviSourceDir -Arguments @('rev-parse', 'HEAD') } else { 'disabled' })",
+    "vcpkg commit: $(Get-GitValue -WorkingDirectory $VcpkgRoot -Arguments @('rev-parse', 'HEAD'))",
+    "triplet: $Triplet",
+    "meson: $(Get-CommandVersion -FilePath 'meson')",
+    "ninja: $(Get-CommandVersion -FilePath 'ninja')",
+    "clang-cl: $(Get-CommandVersion -FilePath 'clang-cl')",
+    "rustc: $(Get-CommandVersion -FilePath 'rustc')",
+    "cargo: $(Get-CommandVersion -FilePath 'cargo')",
+    "cargo-cinstall: $(Get-CommandVersion -FilePath 'cargo-cinstall')",
+    "pkgconf: $(Get-CommandVersion -FilePath $pkgConfExe)",
+    "",
+    "Direct dependency versions:",
+    (Get-DependencyVersion -Label 'glfw3' -PkgConfigName 'glfw3' -VcpkgPortName 'glfw3'),
+    (Get-DependencyVersion -Label 'glslang' -VcpkgPortName 'glslang'),
+    (Get-DependencyVersion -Label 'lcms' -PkgConfigName 'lcms2' -VcpkgPortName 'lcms'),
+    (Get-DependencyVersion -Label 'shaderc' -PkgConfigName 'shaderc' -VcpkgPortName 'shaderc'),
+    (Get-DependencyVersion -Label 'spirv-cross' -PkgConfigName 'spirv-cross-c' -VcpkgPortName 'spirv-cross'),
+    (Get-DependencyVersion -Label 'vulkan-loader' -PkgConfigName 'vulkan' -VcpkgPortName 'vulkan-loader'),
+    (Get-DependencyVersion -Label 'xxhash' -PkgConfigName 'libxxhash' -VcpkgPortName 'xxhash'),
+    (Get-DependencyVersion -Label 'libdovi' -PkgConfigName 'dovi'),
+    "",
+    "Bundled libplacebo submodules:"
+)
+
+$submoduleLines = @()
+foreach ($submodule in @(
+    "3rdparty/glad",
+    "3rdparty/jinja",
+    "3rdparty/markupsafe",
+    "3rdparty/Vulkan-Headers",
+    "3rdparty/fast_float",
+    "demos/3rdparty/nuklear"
+)) {
+    $submodulePath = Join-Path $SourceDir $submodule
+    if (Test-Path $submodulePath) {
+        $submoduleLines += "${submodule}: $(Get-GitValue -WorkingDirectory $submodulePath -Arguments @('rev-parse', 'HEAD'))"
+    }
+}
+
+$versionLines += $submoduleLines
+Set-Content -Path $versionReportPath -Value ($versionLines -join [Environment]::NewLine)
 
 $buildInfo = @"
 libplacebo release: $ReleaseTag
@@ -302,9 +448,12 @@ features:
 
 Set-Content -Path (Join-Path $binaryRoot "BUILD-INFO.txt") -Value $buildInfo
 Set-Content -Path (Join-Path $debugRoot "BUILD-INFO.txt") -Value $buildInfo
+Copy-IfExists -From $versionReportPath -To (Join-Path $binaryRoot "DEPENDENCY-VERSIONS.txt") | Out-Null
+Copy-IfExists -From $versionReportPath -To (Join-Path $debugRoot "DEPENDENCY-VERSIONS.txt") | Out-Null
 
 Copy-Tree -From $demoConfigSource -To $demoConfigRoot
 Set-Content -Path (Join-Path $demoConfigRoot "RELEASE.txt") -Value $buildInfo
+Copy-IfExists -From $versionReportPath -To (Join-Path $demoConfigRoot "DEPENDENCY-VERSIONS.txt") | Out-Null
 
 $artifactPrefix = "libplacebo-$ReleaseTag-windows-x64-clangcl"
 $binaryZip = Join-Path $ArtifactsDir "$artifactPrefix-binary.zip"
