@@ -120,13 +120,25 @@ function Copy-PreserveRelative {
 
 function Write-PkgConfigAlias {
     param(
+        [Parameter(Mandatory = $true)][string]$SourcePc,
         [Parameter(Mandatory = $true)][string]$DestinationPc,
         [Parameter(Mandatory = $true)][string]$PrefixDir,
         [Parameter(Mandatory = $true)][string]$LibraryName,
         [Parameter(Mandatory = $true)][string]$AliasName
     )
 
+    if (-not (Test-Path $SourcePc)) {
+        throw "Required pkg-config file was not found: $SourcePc"
+    }
+
     $prefix = To-MesonPath $PrefixDir
+    $version = "0.29.0"
+    $sourceContent = Get-Content -Path $SourcePc -Raw
+    $versionMatch = [Regex]::Match($sourceContent, "(?m)^Version:\s*(.+)$")
+    if ($versionMatch.Success -and $versionMatch.Groups[1].Value.Trim() -ne "") {
+        $version = $versionMatch.Groups[1].Value.Trim()
+    }
+
     $content = @"
 prefix=$prefix
 exec_prefix=`${prefix}
@@ -135,7 +147,7 @@ includedir=`${prefix}/include/spirv_cross
 
 Name: $AliasName
 Description: Compatibility shim for $AliasName
-Version: unknown
+Version: $version
 Libs: -L`${libdir} -l$LibraryName
 Cflags: -I`${includedir}
 "@
@@ -275,6 +287,7 @@ if ($LibdoviSourceDir -ne "") {
 }
 
 Write-PkgConfigAlias `
+    -SourcePc (Join-Path $releasePkgConfigDir "spirv-cross-c.pc") `
     -DestinationPc (Join-Path $compatReleasePkgConfigDir "spirv-cross-c-shared.pc") `
     -PrefixDir $vcpkgInstalledDir `
     -LibraryName "spirv-cross-c" `
@@ -282,6 +295,7 @@ Write-PkgConfigAlias `
 
 if (Test-Path (Join-Path $debugPkgConfigDir "spirv-cross-c.pc")) {
     Write-PkgConfigAlias `
+        -SourcePc (Join-Path $debugPkgConfigDir "spirv-cross-c.pc") `
         -DestinationPc (Join-Path $compatDebugPkgConfigDir "spirv-cross-c-shared.pc") `
         -PrefixDir (Join-Path $VcpkgInstalledRoot $Triplet) `
         -LibraryName "spirv-cross-cd" `
