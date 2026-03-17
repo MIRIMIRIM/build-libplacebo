@@ -122,7 +122,8 @@ function Write-PkgConfigAlias {
     param(
         [Parameter(Mandatory = $true)][string]$SourcePc,
         [Parameter(Mandatory = $true)][string]$DestinationPc,
-        [Parameter(Mandatory = $true)][string]$AliasName
+        [Parameter(Mandatory = $true)][string]$AliasName,
+        [string]$PrefixOverride = ""
     )
 
     if (-not (Test-Path $SourcePc)) {
@@ -131,6 +132,9 @@ function Write-PkgConfigAlias {
 
     $content = Get-Content -Path $SourcePc -Raw
     $content = [Regex]::Replace($content, "(?m)^Name:\s*.*$", "Name: $AliasName", 1)
+    if ($PrefixOverride -ne "") {
+        $content = [Regex]::Replace($content, "(?m)^prefix\s*=.*$", "prefix=$PrefixOverride", 1)
+    }
     Set-Content -Path $DestinationPc -Value $content
 }
 
@@ -269,13 +273,15 @@ if ($LibdoviSourceDir -ne "") {
 Write-PkgConfigAlias `
     -SourcePc (Join-Path $releasePkgConfigDir "spirv-cross-c.pc") `
     -DestinationPc (Join-Path $compatReleasePkgConfigDir "spirv-cross-c-shared.pc") `
-    -AliasName "spirv-cross-c-shared"
+    -AliasName "spirv-cross-c-shared" `
+    -PrefixOverride (To-MesonPath $vcpkgInstalledDir)
 
 if (Test-Path (Join-Path $debugPkgConfigDir "spirv-cross-c.pc")) {
     Write-PkgConfigAlias `
         -SourcePc (Join-Path $debugPkgConfigDir "spirv-cross-c.pc") `
         -DestinationPc (Join-Path $compatDebugPkgConfigDir "spirv-cross-c-shared.pc") `
-        -AliasName "spirv-cross-c-shared"
+        -AliasName "spirv-cross-c-shared" `
+        -PrefixOverride (To-MesonPath (Join-Path $VcpkgInstalledRoot $Triplet))
 }
 
 $pkgConfigPath = @(
