@@ -143,15 +143,34 @@ function Write-PkgConfigAlias {
 prefix=$prefix
 exec_prefix=`${prefix}
 libdir=`${prefix}/lib
-includedir=`${prefix}/include/spirv_cross
+includedir=`${prefix}/include
 
 Name: $AliasName
 Description: Compatibility shim for $AliasName
 Version: $version
 Libs: -L`${libdir} -l$LibraryName
-Cflags: -I`${includedir}
+Cflags: -I`${includedir} -I`${includedir}/spirv_cross
 "@
     Set-Content -Path $DestinationPc -Value $content
+}
+
+function Patch-LibplaceboMesonForClangCl {
+    param([Parameter(Mandatory = $true)][string]$ProjectDir)
+
+    $mesonBuildPath = Join-Path $ProjectDir "meson.build"
+    if (-not (Test-Path $mesonBuildPath)) {
+        throw "libplacebo meson.build was not found: $mesonBuildPath"
+    }
+
+    $content = Get-Content -Path $mesonBuildPath -Raw
+    $updated = $content `
+        -replace "'-fno-math-errno'", "'/clang:-fno-math-errno'" `
+        -replace "'-fno-signed-zeros'", "'/clang:-fno-signed-zeros'" `
+        -replace "'-fno-trapping-math'", "'/clang:-fno-trapping-math'"
+
+    if ($updated -ne $content) {
+        Set-Content -Path $mesonBuildPath -Value $updated
+    }
 }
 
 function Get-CommandVersion {
@@ -252,12 +271,24 @@ $debugPkgConfigDir = Join-Path $vcpkgInstalledDir "debug\lib\pkgconfig"
 $compatPkgConfigRoot = Join-Path $BuildDir "pkgconfig-compat"
 $compatReleasePkgConfigDir = Join-Path $compatPkgConfigRoot "lib\pkgconfig"
 $compatDebugPkgConfigDir = Join-Path $compatPkgConfigRoot "debug\lib\pkgconfig"
+$compatReleaseIncludeRoot = Join-Path $compatPkgConfigRoot "include"
+$compatDebugIncludeRoot = Join-Path $compatPkgConfigRoot "debug\include"
+$compatReleaseIncludeDir = Join-Path $compatPkgConfigRoot "include\spirv_cross"
+$compatDebugIncludeDir = Join-Path $compatPkgConfigRoot "debug\include\spirv_cross"
+$compatReleaseLibDir = Join-Path $compatPkgConfigRoot "lib"
+$compatDebugLibDir = Join-Path $compatPkgConfigRoot "debug\lib"
 
 Reset-Directory $BuildDir
 Reset-Directory $InstallDir
 Reset-Directory $ArtifactsDir
 Ensure-Directory $compatReleasePkgConfigDir
 Ensure-Directory $compatDebugPkgConfigDir
+Ensure-Directory $compatReleaseIncludeRoot
+Ensure-Directory $compatDebugIncludeRoot
+Ensure-Directory $compatReleaseIncludeDir
+Ensure-Directory $compatDebugIncludeDir
+Ensure-Directory $compatReleaseLibDir
+Ensure-Directory $compatDebugLibDir
 
 if (-not (Test-Path $pkgConfExe)) {
     throw "pkgconf.exe was not found under $pkgConfExe"
@@ -282,14 +313,40 @@ if ($LibdoviSourceDir -ne "") {
         $cargoArgs += @("--target-dir", $LibdoviCargoTargetDir)
     }
 
-    Write-Host "Installing libdovi from $LibdoviSourceDir"
+Write-Host "Installing libdovi from $LibdoviSourceDir"
     Invoke-External -FilePath "cargo" -Arguments $cargoArgs
+}
+
+$spirvCrossIncludeSource = Join-Path $vcpkgInstalledDir "include\spirv_cross"
+if (-not (Test-Path $spirvCrossIncludeSource)) {
+    throw "spirv-cross headers were not found under $spirvCrossIncludeSource"
+}
+
+Copy-Tree -From $spirvCrossIncludeSource -To $compatReleaseIncludeDir
+Copy-Tree -From $spirvCrossIncludeSource -To $compatDebugIncludeDir
+Get-ChildItem -Path $spirvCrossIncludeSource -File | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $compatReleaseIncludeRoot $_.Name) -Force
+    Copy-Item $_.FullName (Join-Path $compatDebugIncludeRoot $_.Name) -Force
+}
+
+Get-ChildItem -Path (Join-Path $vcpkgInstalledDir "lib") -File | Where-Object {
+    $_.Name -match '^spirv-cross-c.*\.(lib|a|dll\.a)$'
+} | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $compatReleaseLibDir $_.Name) -Force
+}
+
+if (Test-Path (Join-Path $vcpkgInstalledDir "debug\lib")) {
+    Get-ChildItem -Path (Join-Path $vcpkgInstalledDir "debug\lib") -File | Where-Object {
+        $_.Name -match '^spirv-cross-c.*\.(lib|a|dll\.a)$'
+    } | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $compatDebugLibDir $_.Name) -Force
+    }
 }
 
 Write-PkgConfigAlias `
     -SourcePc (Join-Path $releasePkgConfigDir "spirv-cross-c.pc") `
     -DestinationPc (Join-Path $compatReleasePkgConfigDir "spirv-cross-c-shared.pc") `
-    -PrefixDir $vcpkgInstalledDir `
+    -PrefixDir $compatPkgConfigRoot `
     -LibraryName "spirv-cross-c" `
     -AliasName "spirv-cross-c-shared"
 
@@ -297,7 +354,7 @@ if (Test-Path (Join-Path $debugPkgConfigDir "spirv-cross-c.pc")) {
     Write-PkgConfigAlias `
         -SourcePc (Join-Path $debugPkgConfigDir "spirv-cross-c.pc") `
         -DestinationPc (Join-Path $compatDebugPkgConfigDir "spirv-cross-c-shared.pc") `
-        -PrefixDir (Join-Path $VcpkgInstalledRoot $Triplet) `
+        -PrefixDir (Join-Path $compatPkgConfigRoot "debug") `
         -LibraryName "spirv-cross-cd" `
         -AliasName "spirv-cross-c-shared"
 }
@@ -326,6 +383,8 @@ $vulkanRegistry = Join-Path $SourceDir "3rdparty\Vulkan-Headers\registry\vk.xml"
 if (-not (Test-Path $vulkanRegistry)) {
     throw "Bundled Vulkan registry was not found: $vulkanRegistry"
 }
+
+Patch-LibplaceboMesonForClangCl -ProjectDir $SourceDir
 
 Write-Host "Building libplacebo $ReleaseTag ($ReleaseDate)"
 Write-Host "Using vcpkg triplet: $Triplet"
