@@ -120,21 +120,25 @@ function Copy-PreserveRelative {
 
 function Write-PkgConfigAlias {
     param(
-        [Parameter(Mandatory = $true)][string]$SourcePc,
         [Parameter(Mandatory = $true)][string]$DestinationPc,
-        [Parameter(Mandatory = $true)][string]$AliasName,
-        [string]$PrefixOverride = ""
+        [Parameter(Mandatory = $true)][string]$PrefixDir,
+        [Parameter(Mandatory = $true)][string]$LibraryName,
+        [Parameter(Mandatory = $true)][string]$AliasName
     )
 
-    if (-not (Test-Path $SourcePc)) {
-        throw "Required pkg-config file was not found: $SourcePc"
-    }
+    $prefix = To-MesonPath $PrefixDir
+    $content = @"
+prefix=$prefix
+exec_prefix=`${prefix}
+libdir=`${prefix}/lib
+includedir=`${prefix}/include/spirv_cross
 
-    $content = Get-Content -Path $SourcePc -Raw
-    $content = [Regex]::Replace($content, "(?m)^Name:\s*.*$", "Name: $AliasName", 1)
-    if ($PrefixOverride -ne "") {
-        $content = [Regex]::Replace($content, "(?m)^prefix\s*=.*$", "prefix=$PrefixOverride", 1)
-    }
+Name: $AliasName
+Description: Compatibility shim for $AliasName
+Version: unknown
+Libs: -L`${libdir} -l$LibraryName
+Cflags: -I`${includedir}
+"@
     Set-Content -Path $DestinationPc -Value $content
 }
 
@@ -271,17 +275,17 @@ if ($LibdoviSourceDir -ne "") {
 }
 
 Write-PkgConfigAlias `
-    -SourcePc (Join-Path $releasePkgConfigDir "spirv-cross-c.pc") `
     -DestinationPc (Join-Path $compatReleasePkgConfigDir "spirv-cross-c-shared.pc") `
-    -AliasName "spirv-cross-c-shared" `
-    -PrefixOverride (To-MesonPath $vcpkgInstalledDir)
+    -PrefixDir $vcpkgInstalledDir `
+    -LibraryName "spirv-cross-c" `
+    -AliasName "spirv-cross-c-shared"
 
 if (Test-Path (Join-Path $debugPkgConfigDir "spirv-cross-c.pc")) {
     Write-PkgConfigAlias `
-        -SourcePc (Join-Path $debugPkgConfigDir "spirv-cross-c.pc") `
         -DestinationPc (Join-Path $compatDebugPkgConfigDir "spirv-cross-c-shared.pc") `
-        -AliasName "spirv-cross-c-shared" `
-        -PrefixOverride (To-MesonPath (Join-Path $VcpkgInstalledRoot $Triplet))
+        -PrefixDir (Join-Path $VcpkgInstalledRoot $Triplet) `
+        -LibraryName "spirv-cross-cd" `
+        -AliasName "spirv-cross-c-shared"
 }
 
 $pkgConfigPath = @(
