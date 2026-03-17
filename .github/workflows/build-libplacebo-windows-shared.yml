@@ -1,0 +1,166 @@
+name: build-libplacebo-windows-shared
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - .github/workflows/build-libplacebo-windows-shared.yml
+      - scripts/**
+      - vcpkg.json
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      VCPKG_DEFAULT_TRIPLET: x64-windows-static-md
+      VCPKG_DISABLE_METRICS: 1
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Meson and Ninja
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install meson ninja
+
+      - name: Install cargo-c
+        run: |
+          cargo install cargo-c --locked
+
+      - name: Resolve latest libplacebo release
+        id: libplacebo_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = Invoke-RestMethod -Headers @{
+            "Authorization" = "Bearer $env:GH_TOKEN"
+            "Accept" = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          } -Uri "https://api.github.com/repos/haasn/libplacebo/releases/latest"
+
+          "tag=$($release.tag_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "published_at=$($release.published_at)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Checkout libplacebo source
+        uses: actions/checkout@v4
+        with:
+          repository: haasn/libplacebo
+          ref: ${{ steps.libplacebo_release.outputs.tag }}
+          path: libplacebo-src
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Resolve latest libdovi tag
+        id: libdovi_release
+        run: |
+          $refs = git ls-remote --tags --refs https://github.com/quietvoid/dovi_tool.git
+
+          $versions = foreach ($line in $refs) {
+            if ($line -match 'refs/tags/libdovi-(\d+\.\d+\.\d+)$') {
+              [PSCustomObject]@{
+                Tag = "libdovi-$($Matches[1])"
+                Version = [version]$Matches[1]
+              }
+            }
+          }
+
+          $latest = $versions | Sort-Object Version -Descending | Select-Object -First 1
+          if ($null -eq $latest) {
+            throw "Could not resolve the latest libdovi tag from quietvoid/dovi_tool."
+          }
+
+          "tag=$($latest.Tag)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Checkout libdovi source
+        uses: actions/checkout@v4
+        with:
+          repository: quietvoid/dovi_tool
+          ref: ${{ steps.libdovi_release.outputs.tag }}
+          path: libdovi-src
+          fetch-depth: 1
+
+      - name: Checkout pinned vcpkg
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: 4b77da7fed37817f124936239197833469f1b9a8
+          path: vcpkg
+          fetch-depth: 1
+
+      - name: Bootstrap vcpkg
+        run: |
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Install vcpkg dependencies
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install `
+            --triplet "$env:VCPKG_DEFAULT_TRIPLET" `
+            --clean-after-build `
+            --x-manifest-root "$env:GITHUB_WORKSPACE"
+
+      - name: Build and package libplacebo
+        run: |
+          & "$env:GITHUB_WORKSPACE\scripts\build-libplacebo.ps1" `
+            -SourceDir "$env:GITHUB_WORKSPACE\libplacebo-src" `
+            -LibdoviSourceDir "$env:GITHUB_WORKSPACE\libdovi-src" `
+            -BuildDir "$env:GITHUB_WORKSPACE\out\build" `
+            -InstallDir "$env:GITHUB_WORKSPACE\out\install" `
+            -ArtifactsDir "$env:GITHUB_WORKSPACE\out\artifacts" `
+            -VcpkgRoot "$env:VCPKG_ROOT" `
+            -Triplet "$env:VCPKG_DEFAULT_TRIPLET" `
+            -ReleaseTag "${{ steps.libplacebo_release.outputs.tag }}" `
+            -ReleaseDate "${{ steps.libplacebo_release.outputs.published_at }}"
+
+      - name: Upload binary zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: libplacebo-binary
+          path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-binary.zip
+          if-no-files-found: error
+
+      - name: Upload debug zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: libplacebo-debug
+          path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-debug.zip
+          if-no-files-found: error
+
+      - name: Upload demo-config zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: libplacebo-demo-config
+          path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-demo-config.zip
+          if-no-files-found: error
+
+      - name: Upload meson logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libplacebo-meson-logs
+          path: out/build/meson-logs
+          if-no-files-found: warn
