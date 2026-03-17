@@ -32,10 +32,10 @@ jobs:
 
     steps:
       - name: Checkout workflow repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -74,7 +74,7 @@ jobs:
           "published_at=$($release.published_at)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Checkout libplacebo source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: haasn/libplacebo
           ref: ${{ steps.libplacebo_release.outputs.tag }}
@@ -104,7 +104,7 @@ jobs:
           "tag=$($latest.Tag)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Checkout libdovi source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: quietvoid/dovi_tool
           ref: ${{ steps.libdovi_release.outputs.tag }}
@@ -112,7 +112,7 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout pinned vcpkg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: microsoft/vcpkg
           ref: 4b77da7fed37817f124936239197833469f1b9a8
@@ -120,7 +120,8 @@ jobs:
           fetch-depth: 1
 
       - name: Restore Rust cache
-        uses: actions/cache@v4
+        id: rust_cache_restore
+        uses: actions/cache/restore@v5
         with:
           path: |
             ${{ env.CARGO_HOME }}\bin
@@ -133,13 +134,24 @@ jobs:
             rust-windows-2022-libdovi-
 
       - name: Restore vcpkg downloads cache
-        uses: actions/cache@v4
+        id: vcpkg_downloads_cache_restore
+        uses: actions/cache/restore@v5
         with:
           path: ${{ env.PROJECT_VCPKG_ROOT }}\downloads
           key: vcpkg-downloads-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-downloads-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-
             vcpkg-downloads-windows-2022-
+
+      - name: Restore installed dependency cache
+        id: vcpkg_installed_cache_restore
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.PROJECT_VCPKG_INSTALLED_ROOT }}
+          key: vcpkg-installed-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-${{ steps.libdovi_release.outputs.tag }}-${{ hashFiles('vcpkg.json', '.github/workflows/build-libplacebo-windows-shared.yml', 'scripts/build-libplacebo.ps1') }}
+          restore-keys: |
+            vcpkg-installed-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-${{ steps.libdovi_release.outputs.tag }}-
+            vcpkg-installed-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-
 
       - name: Bootstrap vcpkg
         run: |
@@ -185,29 +197,54 @@ jobs:
           ```
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
+      - name: Save Rust cache
+        if: ${{ always() && !cancelled() && steps.rust_cache_restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ env.CARGO_HOME }}\bin
+            ${{ env.CARGO_HOME }}\registry
+            ${{ env.CARGO_HOME }}\git
+            ${{ env.LIBDOVI_CARGO_TARGET_DIR }}
+          key: ${{ steps.rust_cache_restore.outputs.cache-primary-key }}
+
+      - name: Save vcpkg downloads cache
+        if: ${{ always() && !cancelled() && steps.vcpkg_downloads_cache_restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.PROJECT_VCPKG_ROOT }}\downloads
+          key: ${{ steps.vcpkg_downloads_cache_restore.outputs.cache-primary-key }}
+
+      - name: Save installed dependency cache
+        if: ${{ always() && !cancelled() && steps.vcpkg_installed_cache_restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.PROJECT_VCPKG_INSTALLED_ROOT }}
+          key: ${{ steps.vcpkg_installed_cache_restore.outputs.cache-primary-key }}
+
       - name: Upload binary zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: libplacebo-binary
           path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-binary.zip
           if-no-files-found: error
 
       - name: Upload debug zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: libplacebo-debug
           path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-debug.zip
           if-no-files-found: error
 
       - name: Upload demo-config zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: libplacebo-demo-config
           path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-demo-config.zip
           if-no-files-found: error
 
       - name: Upload version report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: libplacebo-version-report
           path: out/artifacts/dependency-versions.txt
@@ -215,7 +252,7 @@ jobs:
 
       - name: Upload meson logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: libplacebo-meson-logs
           path: out/build/meson-logs

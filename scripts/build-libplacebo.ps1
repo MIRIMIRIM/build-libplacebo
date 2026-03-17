@@ -33,6 +33,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Invoke-External {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        $rendered = @($FilePath) + $Arguments
+        throw "Command failed with exit code ${LASTEXITCODE}: $($rendered -join ' ')"
+    }
+}
+
 function Reset-Directory {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -168,8 +181,9 @@ function Get-VcpkgPortVersion {
     $json = Get-Content -Path $manifest -Raw | ConvertFrom-Json
     $version = $null
     foreach ($property in @("version", "version-semver", "version-date", "version-string")) {
-        if ($null -ne $json.$property -and $json.$property -ne "") {
-            $version = [string]$json.$property
+        $matchedProperty = $json.PSObject.Properties.Match($property)
+        if ($matchedProperty.Count -gt 0 -and $null -ne $matchedProperty[0].Value -and $matchedProperty[0].Value -ne "") {
+            $version = [string]$matchedProperty[0].Value
             break
         }
     }
@@ -178,8 +192,9 @@ function Get-VcpkgPortVersion {
         $version = "unknown"
     }
 
-    if ($null -ne $json."port-version" -and [int]$json."port-version" -gt 0) {
-        $version = "$version#$( [string]$json.'port-version' )"
+    $portVersionProperty = $json.PSObject.Properties.Match("port-version")
+    if ($portVersionProperty.Count -gt 0 -and [int]$portVersionProperty[0].Value -gt 0) {
+        $version = "$version#$([string]$portVersionProperty[0].Value)"
     }
 
     return $version
@@ -248,7 +263,7 @@ if ($LibdoviSourceDir -ne "") {
     }
 
     Write-Host "Installing libdovi from $LibdoviSourceDir"
-    & cargo @cargoArgs
+    Invoke-External -FilePath "cargo" -Arguments $cargoArgs
 }
 
 Write-PkgConfigAlias `
@@ -292,35 +307,36 @@ Write-Host "Building libplacebo $ReleaseTag ($ReleaseDate)"
 Write-Host "Using vcpkg triplet: $Triplet"
 Write-Host "Using pkg-config path: $pkgConfigPath"
 
-& meson setup $BuildDir $SourceDir `
-    "--prefix=$(To-MesonPath $InstallDir)" `
-    "--bindir=bin" `
-    "--libdir=lib" `
-    "--default-library=shared" `
-    "--buildtype=$BuildType" `
-    "-Db_ndebug=true" `
-    "-Dprefer_static=true" `
-    "-Dvulkan=enabled" `
-    "-Dvk-proc-addr=enabled" `
-    "-Dvulkan-sdk=$(To-MesonPath $vcpkgInstalledDir)" `
-    "-Dvulkan-registry=$(To-MesonPath $vulkanRegistry)" `
-    "-Dopengl=enabled" `
-    "-Dgl-proc-addr=enabled" `
-    "-Dd3d11=enabled" `
-    "-Dglslang=enabled" `
-    "-Dshaderc=enabled" `
-    "-Dlcms=enabled" `
-    "-Dxxhash=enabled" `
-    "-Ddovi=enabled" `
-    "-Dlibdovi=enabled" `
-    "-Ddemos=true" `
-    "-Dtests=false" `
-    "-Dbench=false" `
-    "-Dfuzz=false" `
+Invoke-External -FilePath "meson" -Arguments @(
+    "setup", $BuildDir, $SourceDir,
+    "--prefix=$(To-MesonPath $InstallDir)",
+    "--bindir=bin",
+    "--libdir=lib",
+    "--default-library=shared",
+    "--buildtype=$BuildType",
+    "-Db_ndebug=true",
+    "-Dvulkan=enabled",
+    "-Dvk-proc-addr=enabled",
+    "-Dvulkan-sdk=$(To-MesonPath $vcpkgInstalledDir)",
+    "-Dvulkan-registry=$(To-MesonPath $vulkanRegistry)",
+    "-Dopengl=enabled",
+    "-Dgl-proc-addr=enabled",
+    "-Dd3d11=enabled",
+    "-Dglslang=enabled",
+    "-Dshaderc=enabled",
+    "-Dlcms=enabled",
+    "-Dxxhash=enabled",
+    "-Ddovi=enabled",
+    "-Dlibdovi=enabled",
+    "-Ddemos=true",
+    "-Dtests=false",
+    "-Dbench=false",
+    "-Dfuzz=false",
     "-Dunwind=disabled"
+)
 
-& meson compile -C $BuildDir
-& meson install -C $BuildDir --no-rebuild
+Invoke-External -FilePath "meson" -Arguments @("compile", "-C", $BuildDir)
+Invoke-External -FilePath "meson" -Arguments @("install", "-C", $BuildDir, "--no-rebuild")
 
 $binaryRoot = Join-Path $ArtifactsDir "binary"
 $debugRoot = Join-Path $ArtifactsDir "debug"
