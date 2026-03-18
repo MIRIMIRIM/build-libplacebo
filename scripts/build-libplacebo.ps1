@@ -123,6 +123,8 @@ function Write-PkgConfigAlias {
         [Parameter(Mandatory = $true)][string]$SourcePc,
         [Parameter(Mandatory = $true)][string]$DestinationPc,
         [Parameter(Mandatory = $true)][string]$PrefixDir,
+        [Parameter(Mandatory = $true)][string]$LibraryDir,
+        [Parameter(Mandatory = $true)][string]$IncludeDir,
         [Parameter(Mandatory = $true)][string]$LibraryName,
         [Parameter(Mandatory = $true)][string]$AliasName
     )
@@ -132,6 +134,8 @@ function Write-PkgConfigAlias {
     }
 
     $prefix = To-MesonPath $PrefixDir
+    $libraryDir = To-MesonPath $LibraryDir
+    $includeDir = To-MesonPath $IncludeDir
     $version = "0.29.0"
     $sourceContent = Get-Content -Path $SourcePc -Raw
     $versionMatch = [Regex]::Match($sourceContent, "(?m)^Version:\s*(.+)$")
@@ -142,8 +146,8 @@ function Write-PkgConfigAlias {
     $content = @"
 prefix=$prefix
 exec_prefix=`${prefix}
-libdir=`${prefix}/lib
-includedir=`${prefix}/include
+libdir=$libraryDir
+includedir=$includeDir
 
 Name: $AliasName
 Description: Compatibility shim for $AliasName
@@ -163,13 +167,27 @@ function Patch-LibplaceboMesonForClangCl {
     }
 
     $content = Get-Content -Path $mesonBuildPath -Raw
-    $updated = $content `
-        -replace "'-fno-math-errno'", "'/clang:-fno-math-errno'" `
-        -replace "'-fno-signed-zeros'", "'/clang:-fno-signed-zeros'" `
-        -replace "'-fno-trapping-math'", "'/clang:-fno-trapping-math'"
+    $updated = $content
+    $flagMap = [ordered]@{
+        "-fno-math-errno" = "/clang:-fno-math-errno"
+        "-fno-signed-zeros" = "/clang:-fno-signed-zeros"
+        "-fno-trapping-math" = "/clang:-fno-trapping-math"
+    }
+
+    foreach ($entry in $flagMap.GetEnumerator()) {
+        $pattern = "(?<!/clang:)$([Regex]::Escape($entry.Key))"
+        $updated = [Regex]::Replace($updated, $pattern, $entry.Value)
+    }
 
     if ($updated -ne $content) {
         Set-Content -Path $mesonBuildPath -Value $updated
+    }
+
+    foreach ($entry in $flagMap.GetEnumerator()) {
+        $pattern = "(?<!/clang:)$([Regex]::Escape($entry.Key))"
+        if ([Regex]::IsMatch($updated, $pattern)) {
+            throw "Failed to patch clang-cl-incompatible flag '$($entry.Key)' in $mesonBuildPath"
+        }
     }
 }
 
@@ -271,24 +289,12 @@ $debugPkgConfigDir = Join-Path $vcpkgInstalledDir "debug\lib\pkgconfig"
 $compatPkgConfigRoot = Join-Path $BuildDir "pkgconfig-compat"
 $compatReleasePkgConfigDir = Join-Path $compatPkgConfigRoot "lib\pkgconfig"
 $compatDebugPkgConfigDir = Join-Path $compatPkgConfigRoot "debug\lib\pkgconfig"
-$compatReleaseIncludeRoot = Join-Path $compatPkgConfigRoot "include"
-$compatDebugIncludeRoot = Join-Path $compatPkgConfigRoot "debug\include"
-$compatReleaseIncludeDir = Join-Path $compatPkgConfigRoot "include\spirv_cross"
-$compatDebugIncludeDir = Join-Path $compatPkgConfigRoot "debug\include\spirv_cross"
-$compatReleaseLibDir = Join-Path $compatPkgConfigRoot "lib"
-$compatDebugLibDir = Join-Path $compatPkgConfigRoot "debug\lib"
 
 Reset-Directory $BuildDir
 Reset-Directory $InstallDir
 Reset-Directory $ArtifactsDir
 Ensure-Directory $compatReleasePkgConfigDir
 Ensure-Directory $compatDebugPkgConfigDir
-Ensure-Directory $compatReleaseIncludeRoot
-Ensure-Directory $compatDebugIncludeRoot
-Ensure-Directory $compatReleaseIncludeDir
-Ensure-Directory $compatDebugIncludeDir
-Ensure-Directory $compatReleaseLibDir
-Ensure-Directory $compatDebugLibDir
 
 if (-not (Test-Path $pkgConfExe)) {
     throw "pkgconf.exe was not found under $pkgConfExe"
@@ -313,40 +319,27 @@ if ($LibdoviSourceDir -ne "") {
         $cargoArgs += @("--target-dir", $LibdoviCargoTargetDir)
     }
 
-Write-Host "Installing libdovi from $LibdoviSourceDir"
+    Write-Host "Installing libdovi from $LibdoviSourceDir"
     Invoke-External -FilePath "cargo" -Arguments $cargoArgs
 }
 
-$spirvCrossIncludeSource = Join-Path $vcpkgInstalledDir "include\spirv_cross"
-if (-not (Test-Path $spirvCrossIncludeSource)) {
-    throw "spirv-cross headers were not found under $spirvCrossIncludeSource"
+$spirvCrossHeaderCandidates = @(
+    (Join-Path $vcpkgInstalledDir "include\spirv_cross\spirv_cross_c.h"),
+    (Join-Path $vcpkgInstalledDir "include\spirv_cross_c.h")
+)
+$spirvCrossHeader = $spirvCrossHeaderCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($null -eq $spirvCrossHeader) {
+    throw "spirv-cross C header was not found. Checked: $($spirvCrossHeaderCandidates -join '; ')"
 }
 
-Copy-Tree -From $spirvCrossIncludeSource -To $compatReleaseIncludeDir
-Copy-Tree -From $spirvCrossIncludeSource -To $compatDebugIncludeDir
-Get-ChildItem -Path $spirvCrossIncludeSource -File | ForEach-Object {
-    Copy-Item $_.FullName (Join-Path $compatReleaseIncludeRoot $_.Name) -Force
-    Copy-Item $_.FullName (Join-Path $compatDebugIncludeRoot $_.Name) -Force
-}
-
-Get-ChildItem -Path (Join-Path $vcpkgInstalledDir "lib") -File | Where-Object {
-    $_.Name -match '^spirv-cross-c.*\.(lib|a|dll\.a)$'
-} | ForEach-Object {
-    Copy-Item $_.FullName (Join-Path $compatReleaseLibDir $_.Name) -Force
-}
-
-if (Test-Path (Join-Path $vcpkgInstalledDir "debug\lib")) {
-    Get-ChildItem -Path (Join-Path $vcpkgInstalledDir "debug\lib") -File | Where-Object {
-        $_.Name -match '^spirv-cross-c.*\.(lib|a|dll\.a)$'
-    } | ForEach-Object {
-        Copy-Item $_.FullName (Join-Path $compatDebugLibDir $_.Name) -Force
-    }
-}
+Write-Host "Using SPIRV-Cross C header at $spirvCrossHeader"
 
 Write-PkgConfigAlias `
     -SourcePc (Join-Path $releasePkgConfigDir "spirv-cross-c.pc") `
     -DestinationPc (Join-Path $compatReleasePkgConfigDir "spirv-cross-c-shared.pc") `
-    -PrefixDir $compatPkgConfigRoot `
+    -PrefixDir $vcpkgInstalledDir `
+    -LibraryDir (Join-Path $vcpkgInstalledDir "lib") `
+    -IncludeDir (Join-Path $vcpkgInstalledDir "include") `
     -LibraryName "spirv-cross-c" `
     -AliasName "spirv-cross-c-shared"
 
@@ -354,7 +347,9 @@ if (Test-Path (Join-Path $debugPkgConfigDir "spirv-cross-c.pc")) {
     Write-PkgConfigAlias `
         -SourcePc (Join-Path $debugPkgConfigDir "spirv-cross-c.pc") `
         -DestinationPc (Join-Path $compatDebugPkgConfigDir "spirv-cross-c-shared.pc") `
-        -PrefixDir (Join-Path $compatPkgConfigRoot "debug") `
+        -PrefixDir $vcpkgInstalledDir `
+        -LibraryDir (Join-Path $vcpkgInstalledDir "debug\lib") `
+        -IncludeDir (Join-Path $vcpkgInstalledDir "include") `
         -LibraryName "spirv-cross-cd" `
         -AliasName "spirv-cross-c-shared"
 }
@@ -440,11 +435,17 @@ Ensure-Directory $licenseDir
 Ensure-Directory $libdoviLicenseDir
 
 Copy-Tree -From $InstallDir -To $binaryRoot
+Copy-Tree -From (Join-Path $InstallDir "include") -To (Join-Path $binaryRoot "include")
 Copy-IfExists -From (Join-Path $SourceDir "LICENSE") -To (Join-Path $licenseDir "LICENSE") | Out-Null
 if ($LibdoviSourceDir -ne "") {
     Copy-IfExists -From (Join-Path $LibdoviSourceDir "dolby_vision\LICENSE") -To (Join-Path $libdoviLicenseDir "LICENSE") | Out-Null
 }
 Copy-Tree -From (Join-Path $vcpkgInstalledDir "bin") -To $runtimeBinDir
+
+$publicHeaderDir = Join-Path $binaryRoot "include\libplacebo"
+if (-not (Test-Path $publicHeaderDir)) {
+    throw "Public libplacebo C API headers were not packaged under $publicHeaderDir"
+}
 
 $demoNames = @(
     "colors.exe",

@@ -11,6 +11,7 @@ on:
       - vcpkg.json
 
 permissions:
+  actions: write
   contents: read
 
 defaults:
@@ -26,7 +27,6 @@ jobs:
       PROJECT_VCPKG_INSTALLED_ROOT: ${{ github.workspace }}\vcpkg_installed
       VCPKG_DEFAULT_TRIPLET: x64-windows-static-md
       VCPKG_DISABLE_METRICS: 1
-      VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
       CARGO_HOME: ${{ github.workspace }}\.cargo-home
       LIBDOVI_CARGO_TARGET_DIR: ${{ github.workspace }}\.cargo-target\libdovi
 
