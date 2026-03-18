@@ -286,15 +286,10 @@ $pkgConfExe = Join-Path $vcpkgInstalledDir "tools\pkgconf\pkgconf.exe"
 $releasePkgConfigDir = Join-Path $vcpkgInstalledDir "lib\pkgconfig"
 $sharePkgConfigDir = Join-Path $vcpkgInstalledDir "share\pkgconfig"
 $debugPkgConfigDir = Join-Path $vcpkgInstalledDir "debug\lib\pkgconfig"
-$compatPkgConfigRoot = Join-Path $BuildDir "pkgconfig-compat"
-$compatReleasePkgConfigDir = Join-Path $compatPkgConfigRoot "lib\pkgconfig"
-$compatDebugPkgConfigDir = Join-Path $compatPkgConfigRoot "debug\lib\pkgconfig"
 
 Reset-Directory $BuildDir
 Reset-Directory $InstallDir
 Reset-Directory $ArtifactsDir
-Ensure-Directory $compatReleasePkgConfigDir
-Ensure-Directory $compatDebugPkgConfigDir
 
 if (-not (Test-Path $pkgConfExe)) {
     throw "pkgconf.exe was not found under $pkgConfExe"
@@ -336,7 +331,7 @@ Write-Host "Using SPIRV-Cross C header at $spirvCrossHeader"
 
 Write-PkgConfigAlias `
     -SourcePc (Join-Path $releasePkgConfigDir "spirv-cross-c.pc") `
-    -DestinationPc (Join-Path $compatReleasePkgConfigDir "spirv-cross-c-shared.pc") `
+    -DestinationPc (Join-Path $releasePkgConfigDir "spirv-cross-c-shared.pc") `
     -PrefixDir $vcpkgInstalledDir `
     -LibraryDir (Join-Path $vcpkgInstalledDir "lib") `
     -IncludeDir (Join-Path $vcpkgInstalledDir "include") `
@@ -346,7 +341,7 @@ Write-PkgConfigAlias `
 if (Test-Path (Join-Path $debugPkgConfigDir "spirv-cross-c.pc")) {
     Write-PkgConfigAlias `
         -SourcePc (Join-Path $debugPkgConfigDir "spirv-cross-c.pc") `
-        -DestinationPc (Join-Path $compatDebugPkgConfigDir "spirv-cross-c-shared.pc") `
+        -DestinationPc (Join-Path $debugPkgConfigDir "spirv-cross-c-shared.pc") `
         -PrefixDir $vcpkgInstalledDir `
         -LibraryDir (Join-Path $vcpkgInstalledDir "debug\lib") `
         -IncludeDir (Join-Path $vcpkgInstalledDir "include") `
@@ -355,7 +350,6 @@ if (Test-Path (Join-Path $debugPkgConfigDir "spirv-cross-c.pc")) {
 }
 
 $pkgConfigPath = @(
-    $compatReleasePkgConfigDir,
     $releasePkgConfigDir,
     $sharePkgConfigDir
 ) -join ";"
