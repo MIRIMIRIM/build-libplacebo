@@ -3,6 +3,7 @@ param(
     [string]$SourceDir,
 
     [string]$LibdoviSourceDir = "",
+    [string]$LibdoviCargoTargetDir = "",
 
     [Parameter(Mandatory = $true)]
     [string]$BuildDir,
@@ -17,6 +18,9 @@ param(
     [string]$VcpkgRoot,
 
     [Parameter(Mandatory = $true)]
+    [string]$VcpkgInstalledRoot,
+
+    [Parameter(Mandatory = $true)]
     [string]$ReleaseTag,
 
     [Parameter(Mandatory = $true)]
@@ -28,6 +32,35 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+function Invoke-External {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        $rendered = @($FilePath) + $Arguments
+        throw "Command failed with exit code ${LASTEXITCODE}: $($rendered -join ' ')"
+    }
+}
+
+function Invoke-ExternalLogged {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [string[]]$Arguments = @()
+    )
+
+    Ensure-Directory (Split-Path -Parent $LogPath)
+
+    & $FilePath @Arguments 2>&1 | Tee-Object -FilePath $LogPath
+    if ($LASTEXITCODE -ne 0) {
+        $rendered = @($FilePath) + $Arguments
+        throw "Command failed with exit code ${LASTEXITCODE}: $($rendered -join ' ')"
+    }
+}
 
 function Reset-Directory {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -105,35 +138,290 @@ function Write-PkgConfigAlias {
     param(
         [Parameter(Mandatory = $true)][string]$SourcePc,
         [Parameter(Mandatory = $true)][string]$DestinationPc,
-        [Parameter(Mandatory = $true)][string]$AliasName
+        [Parameter(Mandatory = $true)][string]$AliasName,
+        [string[]]$AdditionalLibs = @()
     )
 
     if (-not (Test-Path $SourcePc)) {
         throw "Required pkg-config file was not found: $SourcePc"
     }
 
-    $content = Get-Content -Path $SourcePc -Raw
-    $content = [Regex]::Replace($content, "(?m)^Name:\s*.*$", "Name: $AliasName", 1)
+    $sourceContent = Get-Content -Path $SourcePc -Raw
+    $content = [Regex]::Replace(
+        $sourceContent,
+        '(?m)^Name:\s*.+$',
+        "Name: $AliasName",
+        1
+    )
+
+    if ($content -eq $sourceContent) {
+        $content = "Name: $AliasName`n$sourceContent"
+    }
+
+    if ($AdditionalLibs.Count -gt 0) {
+        $additionalLibFlags = ($AdditionalLibs | ForEach-Object { "-l$_" }) -join " "
+        $content = [Regex]::Replace(
+            $content,
+            '(?m)^Libs:\s*([^\r\n]+)\r?$',
+            "Libs: `$1 $additionalLibFlags",
+            1
+        )
+    }
+
     Set-Content -Path $DestinationPc -Value $content
+}
+
+function Patch-LibplaceboMesonForClangCl {
+    param([Parameter(Mandatory = $true)][string]$ProjectDir)
+
+    $mesonBuildPath = Join-Path $ProjectDir "meson.build"
+    if (-not (Test-Path $mesonBuildPath)) {
+        throw "libplacebo meson.build was not found: $mesonBuildPath"
+    }
+
+    $content = Get-Content -Path $mesonBuildPath -Raw
+    $updated = $content
+    $flagMap = [ordered]@{
+        "-fno-math-errno" = "/clang:-fno-math-errno"
+        "-fno-signed-zeros" = "/clang:-fno-signed-zeros"
+        "-fno-trapping-math" = "/clang:-fno-trapping-math"
+    }
+
+    foreach ($entry in $flagMap.GetEnumerator()) {
+        $pattern = "(?<!/clang:)$([Regex]::Escape($entry.Key))"
+        $updated = [Regex]::Replace($updated, $pattern, $entry.Value)
+    }
+
+    if ($updated -ne $content) {
+        Set-Content -Path $mesonBuildPath -Value $updated
+    }
+
+    foreach ($entry in $flagMap.GetEnumerator()) {
+        $pattern = "(?<!/clang:)$([Regex]::Escape($entry.Key))"
+        if ([Regex]::IsMatch($updated, $pattern)) {
+            throw "Failed to patch clang-cl-incompatible flag '$($entry.Key)' in $mesonBuildPath"
+        }
+    }
+}
+
+function Patch-LibplaceboWindowsPackaging {
+    param([Parameter(Mandatory = $true)][string]$ProjectDir)
+
+    $srcMesonBuildPath = Join-Path $ProjectDir "src\meson.build"
+    if (-not (Test-Path $srcMesonBuildPath)) {
+        throw "libplacebo src/meson.build was not found: $srcMesonBuildPath"
+    }
+
+    $srcContent = Get-Content -Path $srcMesonBuildPath -Raw
+    $srcUpdated = [Regex]::Replace($srcContent, '(?m)^\s*soversion:\s*apiver,\r?\n', '')
+    if ($srcUpdated -ne $srcContent) {
+        Set-Content -Path $srcMesonBuildPath -Value $srcUpdated
+    }
+
+    $demosMesonBuildPath = Join-Path $ProjectDir "demos\meson.build"
+    if (-not (Test-Path $demosMesonBuildPath)) {
+        throw "libplacebo demos/meson.build was not found: $demosMesonBuildPath"
+    }
+
+    $demosContent = @"
+glfw = dependency('glfw3', required: true)
+
+conf_demos = configuration_data()
+conf_demos.set('HAVE_NUKLEAR', false)
+conf_demos.set('HAVE_EGL', false)
+
+apis = []
+
+if components.get('vulkan')
+  conf_demos.set('HAVE_GLFW_VULKAN', true)
+  apis += static_library('glfw-vk',
+    dependencies: [libplacebo, libm, glfw, vulkan_headers],
+    sources: 'window_glfw.c',
+    c_args: ['-DUSE_VK'],
+  )
+endif
+
+if components.get('opengl')
+  conf_demos.set('HAVE_GLFW_OPENGL', true)
+  apis += static_library('glfw-gl',
+    dependencies: [libplacebo, glfw],
+    sources: 'window_glfw.c',
+    c_args: '-DUSE_GL',
+  )
+endif
+
+if components.get('d3d11')
+  conf_demos.set('HAVE_GLFW_D3D11', true)
+  apis += static_library('glfw-d3d11',
+    dependencies: [libplacebo, glfw],
+    sources: 'window_glfw.c',
+    c_args: '-DUSE_D3D11',
+  )
+endif
+
+configure_file(
+  output: 'config_demos.h',
+  configuration: conf_demos,
+)
+
+if apis.length() == 0
+  error('Colors demo requested but no supported GLFW graphics API backend was found.')
+endif
+
+additional_dep = []
+if host_machine.system() == 'windows'
+  additional_dep += cc.find_library('winmm')
+endif
+
+dep = declare_dependency(
+  dependencies: [ libplacebo, build_deps ] + additional_dep,
+  sources: ['window.c', 'utils.c'],
+  link_with: apis,
+)
+
+executable('colors', 'colors.c',
+  dependencies: [ dep, pl_clock, libm ],
+  link_args: link_args,
+  link_depends: link_depends,
+)
+"@
+    Set-Content -Path $demosMesonBuildPath -Value $demosContent
+}
+
+function Patch-LibplaceboD3D11Warnings {
+    param([Parameter(Mandatory = $true)][string]$ProjectDir)
+
+    $d3d11UtilsPath = Join-Path $ProjectDir "src\d3d11\utils.c"
+    if (-not (Test-Path $d3d11UtilsPath)) {
+        throw "libplacebo src/d3d11/utils.c was not found: $d3d11UtilsPath"
+    }
+
+    $content = Get-Content -Path $d3d11UtilsPath -Raw
+    if ($content -match 'SAMPLER_FEEDBACK_MIN_MIP_OPAQUE') {
+        return
+    }
+
+    $needle = "    D3D11_DXGI_ENUM(DXGI_FORMAT_, B4G4R4A4_UNORM);"
+    $replacement = @"
+    D3D11_DXGI_ENUM(DXGI_FORMAT_, B4G4R4A4_UNORM);
+#ifdef DXGI_FORMAT_A4B4G4R4_UNORM
+    D3D11_DXGI_ENUM(DXGI_FORMAT_, A4B4G4R4_UNORM);
+#endif
+#ifdef DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE
+    D3D11_DXGI_ENUM(DXGI_FORMAT_, SAMPLER_FEEDBACK_MIN_MIP_OPAQUE);
+#endif
+#ifdef DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE
+    D3D11_DXGI_ENUM(DXGI_FORMAT_, SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE);
+#endif
+"@
+
+    $updated = $content.Replace($needle, $replacement.TrimEnd())
+    if ($updated -eq $content) {
+        throw "Failed to patch DXGI enum warnings in $d3d11UtilsPath"
+    }
+
+    Set-Content -Path $d3d11UtilsPath -Value $updated
+}
+
+function Get-CommandVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @("--version")
+    )
+
+    try {
+        return ((& $FilePath @Arguments) | Select-Object -First 1)
+    } catch {
+        return "unavailable"
+    }
+}
+
+function Get-GitValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+
+    try {
+        return ((git -C $WorkingDirectory @Arguments) | Select-Object -First 1)
+    } catch {
+        return "unavailable"
+    }
+}
+
+function Get-PkgConfigVersion {
+    param([Parameter(Mandatory = $true)][string]$PackageName)
+
+    try {
+        return ((& $pkgConfExe --modversion $PackageName 2>$null) | Select-Object -First 1)
+    } catch {
+        return ""
+    }
+}
+
+function Get-VcpkgPortVersion {
+    param([Parameter(Mandatory = $true)][string]$PortName)
+
+    $manifest = Join-Path $VcpkgRoot "ports\$PortName\vcpkg.json"
+    if (-not (Test-Path $manifest)) {
+        return "unknown"
+    }
+
+    $json = Get-Content -Path $manifest -Raw | ConvertFrom-Json
+    $version = $null
+    foreach ($property in @("version", "version-semver", "version-date", "version-string")) {
+        $matchedProperty = $json.PSObject.Properties.Match($property)
+        if ($matchedProperty.Count -gt 0 -and $null -ne $matchedProperty[0].Value -and $matchedProperty[0].Value -ne "") {
+            $version = [string]$matchedProperty[0].Value
+            break
+        }
+    }
+
+    if ($null -eq $version -or $version -eq "") {
+        $version = "unknown"
+    }
+
+    $portVersionProperty = $json.PSObject.Properties.Match("port-version")
+    if ($portVersionProperty.Count -gt 0 -and [int]$portVersionProperty[0].Value -gt 0) {
+        $version = "$version#$([string]$portVersionProperty[0].Value)"
+    }
+
+    return $version
+}
+
+function Get-DependencyVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [string]$PkgConfigName = "",
+        [string]$VcpkgPortName = ""
+    )
+
+    if ($PkgConfigName -ne "") {
+        $pkgVersion = Get-PkgConfigVersion $PkgConfigName
+        if ($pkgVersion) {
+            return "${Label}: $pkgVersion (pkg-config: $PkgConfigName)"
+        }
+    }
+
+    if ($VcpkgPortName -ne "") {
+        return "${Label}: $(Get-VcpkgPortVersion $VcpkgPortName) (vcpkg port: $VcpkgPortName)"
+    }
+
+    return "${Label}: unknown"
 }
 
 $workspaceRoot = Split-Path -Parent $PSScriptRoot
 $demoConfigSource = Join-Path $workspaceRoot "demo-config"
 
-$vcpkgInstalledDir = Join-Path $VcpkgRoot "installed\$Triplet"
+$vcpkgInstalledDir = Join-Path $VcpkgInstalledRoot $Triplet
 $pkgConfExe = Join-Path $vcpkgInstalledDir "tools\pkgconf\pkgconf.exe"
 $releasePkgConfigDir = Join-Path $vcpkgInstalledDir "lib\pkgconfig"
 $sharePkgConfigDir = Join-Path $vcpkgInstalledDir "share\pkgconfig"
 $debugPkgConfigDir = Join-Path $vcpkgInstalledDir "debug\lib\pkgconfig"
-$compatPkgConfigRoot = Join-Path $BuildDir "pkgconfig-compat"
-$compatReleasePkgConfigDir = Join-Path $compatPkgConfigRoot "lib\pkgconfig"
-$compatDebugPkgConfigDir = Join-Path $compatPkgConfigRoot "debug\lib\pkgconfig"
 
 Reset-Directory $BuildDir
 Reset-Directory $InstallDir
 Reset-Directory $ArtifactsDir
-Ensure-Directory $compatReleasePkgConfigDir
-Ensure-Directory $compatDebugPkgConfigDir
 
 if (-not (Test-Path $pkgConfExe)) {
     throw "pkgconf.exe was not found under $pkgConfExe"
@@ -145,29 +433,74 @@ if ($LibdoviSourceDir -ne "") {
         throw "libdovi Cargo manifest was not found: $libdoviManifest"
     }
 
+    $cargoArgs = @(
+        "cinstall",
+        "--manifest-path", $libdoviManifest,
+        "--release",
+        "--features", "capi",
+        "--library-type", "staticlib",
+        "--prefix", $vcpkgInstalledDir
+    )
+
+    if ($LibdoviCargoTargetDir -ne "") {
+        $cargoArgs += @("--target-dir", $LibdoviCargoTargetDir)
+    }
+
     Write-Host "Installing libdovi from $LibdoviSourceDir"
-    & cargo cinstall `
-        --manifest-path $libdoviManifest `
-        --release `
-        --features capi `
-        --library-type staticlib `
-        --prefix $vcpkgInstalledDir
+    $previousRustFlags = $env:RUSTFLAGS
+    $rustFlagsParts = @()
+    if ($previousRustFlags) {
+        $rustFlagsParts += $previousRustFlags
+    }
+    $rustFlagsParts += "-Adead_code"
+    $env:RUSTFLAGS = $rustFlagsParts -join " "
+    try {
+        Invoke-External -FilePath "cargo" -Arguments $cargoArgs
+    } finally {
+        if ($null -eq $previousRustFlags) {
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+        } else {
+            $env:RUSTFLAGS = $previousRustFlags
+        }
+    }
 }
+
+$spirvCrossHeaderCandidates = @(
+    (Join-Path $vcpkgInstalledDir "include\spirv_cross\spirv_cross_c.h"),
+    (Join-Path $vcpkgInstalledDir "include\spirv_cross_c.h")
+)
+$spirvCrossHeader = $spirvCrossHeaderCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($null -eq $spirvCrossHeader) {
+    throw "spirv-cross C header was not found. Checked: $($spirvCrossHeaderCandidates -join '; ')"
+}
+
+$spirvCrossStaticDeps = @(
+    "spirv-cross-core",
+    "spirv-cross-cpp",
+    "spirv-cross-glsl",
+    "spirv-cross-hlsl",
+    "spirv-cross-msl",
+    "spirv-cross-reflect",
+    "spirv-cross-util"
+)
+
+Write-Host "Using SPIRV-Cross C header at $spirvCrossHeader"
 
 Write-PkgConfigAlias `
     -SourcePc (Join-Path $releasePkgConfigDir "spirv-cross-c.pc") `
-    -DestinationPc (Join-Path $compatReleasePkgConfigDir "spirv-cross-c-shared.pc") `
-    -AliasName "spirv-cross-c-shared"
+    -DestinationPc (Join-Path $releasePkgConfigDir "spirv-cross-c-shared.pc") `
+    -AliasName "spirv-cross-c-shared" `
+    -AdditionalLibs $spirvCrossStaticDeps
 
 if (Test-Path (Join-Path $debugPkgConfigDir "spirv-cross-c.pc")) {
     Write-PkgConfigAlias `
         -SourcePc (Join-Path $debugPkgConfigDir "spirv-cross-c.pc") `
-        -DestinationPc (Join-Path $compatDebugPkgConfigDir "spirv-cross-c-shared.pc") `
-        -AliasName "spirv-cross-c-shared"
+        -DestinationPc (Join-Path $debugPkgConfigDir "spirv-cross-c-shared.pc") `
+        -AliasName "spirv-cross-c-shared" `
+        -AdditionalLibs $spirvCrossStaticDeps
 }
 
 $pkgConfigPath = @(
-    $compatReleasePkgConfigDir,
     $releasePkgConfigDir,
     $sharePkgConfigDir
 ) -join ";"
@@ -185,51 +518,86 @@ $env:LD = "lld-link"
 $env:NM = "llvm-nm"
 $env:STRIP = "llvm-strip"
 
+$spirvCrossAliasPc = Join-Path $releasePkgConfigDir "spirv-cross-c-shared.pc"
+Write-Host "Generated pkg-config alias at $spirvCrossAliasPc"
+Get-Content $spirvCrossAliasPc | ForEach-Object { Write-Host "  $_" }
+
+$spirvCrossPkgVersion = (& $pkgConfExe --modversion spirv-cross-c-shared 2>&1 | Select-Object -First 1)
+if ($LASTEXITCODE -ne 0) {
+    throw "pkgconf failed to resolve spirv-cross-c-shared version: $spirvCrossPkgVersion"
+}
+
+$spirvCrossPkgCflags = (& $pkgConfExe --cflags spirv-cross-c-shared 2>&1 | Select-Object -First 1)
+if ($LASTEXITCODE -ne 0) {
+    throw "pkgconf failed to resolve spirv-cross-c-shared cflags: $spirvCrossPkgCflags"
+}
+
+$spirvCrossPkgLibs = (& $pkgConfExe --libs spirv-cross-c-shared 2>&1 | Select-Object -First 1)
+if ($LASTEXITCODE -ne 0) {
+    throw "pkgconf failed to resolve spirv-cross-c-shared libs: $spirvCrossPkgLibs"
+}
+
+if ($spirvCrossPkgLibs -notmatch '(?:^|\s)-lspirv-cross-core(?:\s|$)') {
+    throw "spirv-cross-c-shared libs are incomplete: $spirvCrossPkgLibs"
+}
+
+Write-Host "spirv-cross-c-shared version: $spirvCrossPkgVersion"
+Write-Host "spirv-cross-c-shared cflags: $spirvCrossPkgCflags"
+Write-Host "spirv-cross-c-shared libs: $spirvCrossPkgLibs"
+
 $vulkanRegistry = Join-Path $SourceDir "3rdparty\Vulkan-Headers\registry\vk.xml"
 
 if (-not (Test-Path $vulkanRegistry)) {
     throw "Bundled Vulkan registry was not found: $vulkanRegistry"
 }
 
+Patch-LibplaceboMesonForClangCl -ProjectDir $SourceDir
+Patch-LibplaceboWindowsPackaging -ProjectDir $SourceDir
+Patch-LibplaceboD3D11Warnings -ProjectDir $SourceDir
+
 Write-Host "Building libplacebo $ReleaseTag ($ReleaseDate)"
 Write-Host "Using vcpkg triplet: $Triplet"
 Write-Host "Using pkg-config path: $pkgConfigPath"
 
-& meson setup $BuildDir $SourceDir `
-    "--prefix=$(To-MesonPath $InstallDir)" `
-    "--bindir=bin" `
-    "--libdir=lib" `
-    "--default-library=shared" `
-    "--buildtype=$BuildType" `
-    "-Db_ndebug=true" `
-    "-Dprefer_static=true" `
-    "-Dvulkan=enabled" `
-    "-Dvk-proc-addr=enabled" `
-    "-Dvulkan-sdk=$(To-MesonPath $vcpkgInstalledDir)" `
-    "-Dvulkan-registry=$(To-MesonPath $vulkanRegistry)" `
-    "-Dopengl=enabled" `
-    "-Dgl-proc-addr=enabled" `
-    "-Dd3d11=enabled" `
-    "-Dglslang=enabled" `
-    "-Dshaderc=enabled" `
-    "-Dlcms=enabled" `
-    "-Dxxhash=enabled" `
-    "-Ddovi=enabled" `
-    "-Dlibdovi=enabled" `
-    "-Ddemos=true" `
-    "-Dtests=false" `
-    "-Dbench=false" `
-    "-Dfuzz=false" `
-    "-Dunwind=disabled"
+$compileLogPath = Join-Path $BuildDir "meson-logs\compile.log"
+$installLogPath = Join-Path $BuildDir "meson-logs\install.log"
 
-& meson compile -C $BuildDir
-& meson install -C $BuildDir --no-rebuild
+Invoke-External -FilePath "meson" -Arguments @(
+    "setup", $BuildDir, $SourceDir,
+    "--prefix=$(To-MesonPath $InstallDir)",
+    "--bindir=bin",
+    "--libdir=lib",
+    "--default-library=shared",
+    "--buildtype=$BuildType",
+    "-Db_ndebug=true",
+    "-Dvulkan=enabled",
+    "-Dvk-proc-addr=enabled",
+    "-Dvulkan-sdk=$(To-MesonPath $vcpkgInstalledDir)",
+    "-Dvulkan-registry=$(To-MesonPath $vulkanRegistry)",
+    "-Dopengl=enabled",
+    "-Dgl-proc-addr=enabled",
+    "-Dd3d11=enabled",
+    "-Dglslang=enabled",
+    "-Dshaderc=enabled",
+    "-Dlcms=enabled",
+    "-Dxxhash=enabled",
+    "-Ddovi=enabled",
+    "-Dlibdovi=enabled",
+    "-Ddemos=true",
+    "-Dtests=false",
+    "-Dbench=false",
+    "-Dfuzz=false",
+    "-Dunwind=disabled"
+)
+
+Invoke-ExternalLogged -FilePath "meson" -LogPath $compileLogPath -Arguments @("compile", "-C", $BuildDir)
+Invoke-ExternalLogged -FilePath "meson" -LogPath $installLogPath -Arguments @("install", "-C", $BuildDir, "--no-rebuild")
 
 $binaryRoot = Join-Path $ArtifactsDir "binary"
 $debugRoot = Join-Path $ArtifactsDir "debug"
 $demoConfigRoot = Join-Path $ArtifactsDir "demo-config"
 $runtimeBinDir = Join-Path $binaryRoot "bin"
-$demoBinaryDir = Join-Path $binaryRoot "demo\bin"
+$demoBinaryDir = Join-Path $binaryRoot "demo"
 $demoDebugDir = Join-Path $debugRoot "demo"
 $licenseDir = Join-Path $binaryRoot "share\licenses\libplacebo"
 $libdoviLicenseDir = Join-Path $binaryRoot "share\licenses\libdovi"
@@ -248,14 +616,33 @@ Copy-IfExists -From (Join-Path $SourceDir "LICENSE") -To (Join-Path $licenseDir 
 if ($LibdoviSourceDir -ne "") {
     Copy-IfExists -From (Join-Path $LibdoviSourceDir "dolby_vision\LICENSE") -To (Join-Path $libdoviLicenseDir "LICENSE") | Out-Null
 }
-Copy-Tree -From (Join-Path $vcpkgInstalledDir "bin") -To $runtimeBinDir
+
+Get-ChildItem -Path $binaryRoot -Recurse -Filter "*.pdb" -File | Remove-Item -Force
+$binaryLibDir = Join-Path $binaryRoot "lib"
+if (Test-Path $binaryLibDir) {
+    Remove-Item -Recurse -Force $binaryLibDir
+}
+$binaryVulkanLoader = Join-Path $runtimeBinDir "vulkan-1.dll"
+if (Test-Path $binaryVulkanLoader) {
+    Remove-Item -Force $binaryVulkanLoader
+}
+
+$publicHeaderDir = Join-Path $binaryRoot "include\libplacebo"
+if (-not (Test-Path $publicHeaderDir)) {
+    throw "Public libplacebo C API headers were not packaged under $publicHeaderDir"
+}
+
+$runtimeDllPath = Join-Path $runtimeBinDir "libplacebo.dll"
+if (-not (Test-Path $runtimeDllPath)) {
+    $detectedDlls = @(
+        Get-ChildItem -Path $runtimeBinDir -Filter "libplacebo*.dll" -File -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.Name }
+    )
+    throw "Expected Windows runtime DLL at $runtimeDllPath. Found: $($detectedDlls -join ', ')"
+}
 
 $demoNames = @(
-    "colors.exe",
-    "sdlimage.exe",
-    "plplay.exe",
-    "video-filtering.exe",
-    "multigpu-bench.exe"
+    "colors.exe"
 )
 
 foreach ($demoName in $demoNames) {
@@ -271,13 +658,67 @@ foreach ($demoName in $demoNames) {
 }
 
 Copy-PreserveRelative -BaseDir $BuildDir -Filter "*.pdb" -DestinationRoot $debugRoot
-Copy-PreserveRelative -BaseDir (Join-Path $vcpkgInstalledDir "bin") -Filter "*.pdb" -DestinationRoot (Join-Path $debugRoot "runtime")
 if ($LibdoviSourceDir -ne "") {
-    Copy-PreserveRelative -BaseDir (Join-Path $LibdoviSourceDir "target\release") -Filter "*.pdb" -DestinationRoot (Join-Path $debugRoot "libdovi")
+    $libdoviPdbRoot = if ($LibdoviCargoTargetDir -ne "") { Join-Path $LibdoviCargoTargetDir "release" } else { Join-Path $LibdoviSourceDir "target\release" }
+    Copy-PreserveRelative -BaseDir $libdoviPdbRoot -Filter "*.pdb" -DestinationRoot (Join-Path $debugRoot "libdovi")
 }
 Copy-IfExists `
     -From (Join-Path $BuildDir "meson-logs\meson-log.txt") `
     -To (Join-Path $debugRoot "logs\meson-log.txt") | Out-Null
+Copy-IfExists `
+    -From $compileLogPath `
+    -To (Join-Path $debugRoot "logs\compile.log") | Out-Null
+Copy-IfExists `
+    -From $installLogPath `
+    -To (Join-Path $debugRoot "logs\install.log") | Out-Null
+
+$versionReportPath = Join-Path $ArtifactsDir "dependency-versions.txt"
+$versionLines = @(
+    "libplacebo tag: $ReleaseTag",
+    "libplacebo release date: $ReleaseDate",
+    "libplacebo commit: $(Get-GitValue -WorkingDirectory $SourceDir -Arguments @('rev-parse', 'HEAD'))",
+    "libdovi tag: $(if ($LibdoviSourceDir -ne '') { Get-GitValue -WorkingDirectory $LibdoviSourceDir -Arguments @('describe', '--tags', '--exact-match') } else { 'disabled' })",
+    "libdovi commit: $(if ($LibdoviSourceDir -ne '') { Get-GitValue -WorkingDirectory $LibdoviSourceDir -Arguments @('rev-parse', 'HEAD') } else { 'disabled' })",
+    "vcpkg commit: $(Get-GitValue -WorkingDirectory $VcpkgRoot -Arguments @('rev-parse', 'HEAD'))",
+    "triplet: $Triplet",
+    "meson: $(Get-CommandVersion -FilePath 'meson')",
+    "ninja: $(Get-CommandVersion -FilePath 'ninja')",
+    "clang-cl: $(Get-CommandVersion -FilePath 'clang-cl')",
+    "rustc: $(Get-CommandVersion -FilePath 'rustc')",
+    "cargo: $(Get-CommandVersion -FilePath 'cargo')",
+    "cargo-cinstall: $(Get-CommandVersion -FilePath 'cargo-cinstall')",
+    "pkgconf: $(Get-CommandVersion -FilePath $pkgConfExe)",
+    "",
+    "Direct dependency versions:",
+    (Get-DependencyVersion -Label 'glfw3' -PkgConfigName 'glfw3' -VcpkgPortName 'glfw3'),
+    (Get-DependencyVersion -Label 'glslang' -VcpkgPortName 'glslang'),
+    (Get-DependencyVersion -Label 'lcms' -PkgConfigName 'lcms2' -VcpkgPortName 'lcms'),
+    (Get-DependencyVersion -Label 'shaderc' -PkgConfigName 'shaderc' -VcpkgPortName 'shaderc'),
+    (Get-DependencyVersion -Label 'spirv-cross' -PkgConfigName 'spirv-cross-c' -VcpkgPortName 'spirv-cross'),
+    (Get-DependencyVersion -Label 'vulkan-loader' -PkgConfigName 'vulkan' -VcpkgPortName 'vulkan-loader'),
+    (Get-DependencyVersion -Label 'xxhash' -PkgConfigName 'libxxhash' -VcpkgPortName 'xxhash'),
+    (Get-DependencyVersion -Label 'libdovi' -PkgConfigName 'dovi'),
+    "",
+    "Bundled libplacebo submodules:"
+)
+
+$submoduleLines = @()
+foreach ($submodule in @(
+    "3rdparty/glad",
+    "3rdparty/jinja",
+    "3rdparty/markupsafe",
+    "3rdparty/Vulkan-Headers",
+    "3rdparty/fast_float",
+    "demos/3rdparty/nuklear"
+)) {
+    $submodulePath = Join-Path $SourceDir $submodule
+    if (Test-Path $submodulePath) {
+        $submoduleLines += "${submodule}: $(Get-GitValue -WorkingDirectory $submodulePath -Arguments @('rev-parse', 'HEAD'))"
+    }
+}
+
+$versionLines += $submoduleLines
+Set-Content -Path $versionReportPath -Value ($versionLines -join [Environment]::NewLine)
 
 $buildInfo = @"
 libplacebo release: $ReleaseTag
@@ -302,9 +743,12 @@ features:
 
 Set-Content -Path (Join-Path $binaryRoot "BUILD-INFO.txt") -Value $buildInfo
 Set-Content -Path (Join-Path $debugRoot "BUILD-INFO.txt") -Value $buildInfo
+Copy-IfExists -From $versionReportPath -To (Join-Path $binaryRoot "DEPENDENCY-VERSIONS.txt") | Out-Null
+Copy-IfExists -From $versionReportPath -To (Join-Path $debugRoot "DEPENDENCY-VERSIONS.txt") | Out-Null
 
 Copy-Tree -From $demoConfigSource -To $demoConfigRoot
 Set-Content -Path (Join-Path $demoConfigRoot "RELEASE.txt") -Value $buildInfo
+Copy-IfExists -From $versionReportPath -To (Join-Path $demoConfigRoot "DEPENDENCY-VERSIONS.txt") | Out-Null
 
 $artifactPrefix = "libplacebo-$ReleaseTag-windows-x64-clangcl"
 $binaryZip = Join-Path $ArtifactsDir "$artifactPrefix-binary.zip"
