@@ -26,7 +26,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ReleaseDate,
 
-    [string]$Triplet = "x64-windows-static-md",
+    [string]$Triplet = "x64-windows-static",
     [string]$BuildType = "debugoptimized"
 )
 
@@ -413,6 +413,8 @@ function Get-DependencyVersion {
 $workspaceRoot = Split-Path -Parent $PSScriptRoot
 $demoConfigSource = Join-Path $workspaceRoot "demo-config"
 
+$staticCrt = $Triplet -eq "x64-windows-static"
+$vsCrt = if ($staticCrt) { "mt" } else { "md" }
 $vcpkgInstalledDir = Join-Path $VcpkgInstalledRoot $Triplet
 $pkgConfExe = Join-Path $vcpkgInstalledDir "tools\pkgconf\pkgconf.exe"
 $releasePkgConfigDir = Join-Path $vcpkgInstalledDir "lib\pkgconfig"
@@ -451,6 +453,11 @@ if ($LibdoviSourceDir -ne "") {
     $rustFlagsParts = @()
     if ($previousRustFlags) {
         $rustFlagsParts += $previousRustFlags
+    }
+    if ($staticCrt) {
+        # Keep crt-static off host tools such as proc macros.
+        $cargoArgs += @("--target", "x86_64-pc-windows-msvc")
+        $rustFlagsParts += "-Ctarget-feature=+crt-static"
     }
     $rustFlagsParts += "-Adead_code"
     $env:RUSTFLAGS = $rustFlagsParts -join " "
@@ -570,6 +577,7 @@ Invoke-External -FilePath "meson" -Arguments @(
     "--default-library=shared",
     "--buildtype=$BuildType",
     "-Db_ndebug=true",
+    "-Db_vscrt=$vsCrt",
     "-Dvulkan=enabled",
     "-Dvk-proc-addr=enabled",
     "-Dvulkan-sdk=$(To-MesonPath $vcpkgInstalledDir)",
@@ -639,6 +647,15 @@ if (-not (Test-Path $runtimeDllPath)) {
         ForEach-Object { $_.Name }
     )
     throw "Expected Windows runtime DLL at $runtimeDllPath. Found: $($detectedDlls -join ', ')"
+}
+
+if ($staticCrt) {
+    $dependencies = Invoke-External -FilePath "dumpbin" -Arguments @("/nologo", "/dependents", $runtimeDllPath)
+    $dependencies | Write-Host
+    $crtImports = $dependencies -match '^\s*(?:msvcp|msvcr|vcruntime|concrt|vcomp|ucrtbase|api-ms-win-crt-)[^\s]*\.dll\s*$'
+    if ($crtImports) {
+        throw "Unexpected CRT imports in libplacebo.dll: $($crtImports.Trim() -join ', ')"
+    }
 }
 
 $demoNames = @(
