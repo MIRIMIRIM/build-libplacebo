@@ -561,6 +561,8 @@ if (-not (Test-Path $vulkanRegistry)) {
 Patch-LibplaceboMesonForClangCl -ProjectDir $SourceDir
 Patch-LibplaceboWindowsPackaging -ProjectDir $SourceDir
 Patch-LibplaceboD3D11Warnings -ProjectDir $SourceDir
+$workgroupPatch = & "$PSScriptRoot/patch-d3d11-workgroups.ps1" -SourceDir $SourceDir
+Write-Host "D3D11 workgroup alignment patch: $workgroupPatch"
 
 Write-Host "Building libplacebo $ReleaseTag ($ReleaseDate)"
 Write-Host "Using vcpkg triplet: $Triplet"
@@ -692,6 +694,7 @@ Copy-IfExists `
 $versionReportPath = Join-Path $ArtifactsDir "dependency-versions.txt"
 $versionLines = @(
     "libplacebo tag: $ReleaseTag",
+    "D3D11 workgroup alignment patch: $workgroupPatch",
     "libplacebo release date: $ReleaseDate",
     "libplacebo commit: $(Get-GitValue -WorkingDirectory $SourceDir -Arguments @('rev-parse', 'HEAD'))",
     "libdovi tag: $(if ($LibdoviSourceDir -ne '') { Get-GitValue -WorkingDirectory $LibdoviSourceDir -Arguments @('describe', '--tags', '--exact-match') } else { 'disabled' })",

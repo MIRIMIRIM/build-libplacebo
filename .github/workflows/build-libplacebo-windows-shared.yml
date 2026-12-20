@@ -245,6 +245,15 @@ jobs:
             -ReleaseTag "${{ steps.libplacebo_release.outputs.tag }}" `
             -ReleaseDate "${{ steps.libplacebo_release.outputs.published_at }}"
 
+      - name: Verify D3D11 pass creation with WARP
+        run: |
+          $install = Join-Path $env:GITHUB_WORKSPACE 'out/install'
+          $smoke = Join-Path $install 'bin/test-d3d11-pass.exe'
+          & cl.exe /nologo /std:c++20 /O2 /MT /EHsc "/I$install/include" scripts/test-d3d11-pass.cpp "/Fe:$smoke" /Fo:out/test-d3d11-pass.obj /link "$install/lib/libplacebo.lib"
+          if ($LASTEXITCODE) { throw 'D3D11 smoke compilation failed.' }
+          & $smoke
+          if ($LASTEXITCODE) { throw "D3D11 smoke failed with exit code $LASTEXITCODE." }
+
       - name: Print version report
         run: |
           Get-Content "$env:GITHUB_WORKSPACE\out\artifacts\dependency-versions.txt"
