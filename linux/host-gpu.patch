@@ -1,0 +1,101 @@
+--- a/src/opengl/context.c
++++ b/src/opengl/context.c
+@@ -17,4 +17,5 @@
+
+ #include <ctype.h>
++#include <dlfcn.h>
+
+ #include "common.h"
+@@ -90,19 +91,4 @@
+     pl_gpu_destroy(pl_gl->gpu);
+
+-#ifdef PL_HAVE_GL_PROC_ADDR
+-    if (p->is_gles) {
+-        gladLoaderUnloadGLES2Context(gl);
+-    } else {
+-        gladLoaderUnloadGLContext(gl);
+-    }
+-
+-    bool used_loader = !p->params.get_proc_addr && !p->params.get_proc_addr_ex;
+-    if (p->params.egl_display && used_loader) {
+-        pl_static_mutex_lock(&glad_egl_mutex);
+-        gladLoaderUnloadEGL();
+-        pl_static_mutex_unlock(&glad_egl_mutex);
+-    }
+-#endif
+-
+     gl_release_current(pl_gl);
+     pl_mutex_destroy(&p->lock);
+@@ -120,4 +106,19 @@
+         PL_ARRAY_APPEND(alloc, *arr, (char *) ext.buf);
+     }
++}
++
++// The host owns the current GL context and its driver libraries.
++static pl_voidfunc_t host_gl_proc(const char *name)
++{
++    pl_voidfunc_t fn = dlsym(RTLD_DEFAULT, name);
++    if (fn)
++        return fn;
++
++    pl_voidfunc_t (*egl)(const char *) = dlsym(RTLD_DEFAULT, "eglGetProcAddress");
++    if (egl && (fn = egl(name)))
++        return fn;
++
++    pl_voidfunc_t (*glx)(const unsigned char *) = dlsym(RTLD_DEFAULT, "glXGetProcAddress");
++    return glx ? glx((const unsigned char *) name) : NULL;
+ }
+
+@@ -144,5 +145,5 @@
+     } else {
+ #ifdef PL_HAVE_GL_PROC_ADDR
+-        ok = gladLoaderLoadGLContext(gl);
++        ok = gladLoadGLContext(gl, host_gl_proc);
+ #else
+         PL_FATAL(p, "No `glGetProcAddress` function provided, and libplacebo "
+@@ -167,5 +168,5 @@
+         } else {
+ #ifdef PL_HAVE_GL_PROC_ADDR
+-            ok = gladLoaderLoadGLES2Context(gl);
++            ok = gladLoadGLES2Context(gl, host_gl_proc);
+ #else
+             pl_unreachable();
+@@ -236,5 +237,5 @@
+         } else {
+ #ifdef PL_HAVE_GL_PROC_ADDR
+-            ok = gladLoaderLoadEGL(params->egl_display);
++            ok = gladLoadEGL(params->egl_display, host_gl_proc);
+ #else
+             pl_unreachable();
+--- a/src/opengl/include/glad/meson.build
++++ b/src/opengl/include/glad/meson.build
+@@ -21,5 +21,5 @@
+     '--reproducible', '--merge', '--api=gl:core,gles2,egl',
+     '--extensions=' + ','.join(gl_extensions), 'c', '--header-only', '--mx'
+-  ] + (opengl_link.allowed() ? ['--loader'] : [])
++  ]
+ )
+
+--- a/src/vulkan/context.c
++++ b/src/vulkan/context.c
+@@ -21,9 +21,5 @@
+ #include "gpu.h"
+
+-#ifdef PL_HAVE_VK_PROC_ADDR
+-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(
+-    VkInstance                                  instance,
+-    const char*                                 pName);
+-#endif
++#include <dlfcn.h>
+
+ const struct pl_vk_inst_params pl_vk_inst_default_params = {0};
+@@ -579,5 +575,8 @@
+
+ #ifdef PL_HAVE_VK_PROC_ADDR
+-    return vkGetInstanceProcAddr;
++    get_proc_addr = dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr");
++    if (!get_proc_addr)
++        pl_fatal(log, "Provide vkGetInstanceProcAddr or load Vulkan in the host.");
++    return get_proc_addr;
+ #else
+     pl_fatal(log, "No `vkGetInstanceProcAddr` function provided, and "

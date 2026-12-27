@@ -1,57 +1,107 @@
-name: build-libplacebo-windows-shared
+name: build-libplacebo-shared
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish both platforms in one release from master
+        type: boolean
+        default: false
   push:
-    branches:
-      - master
+    branches: [master]
+    tags: ['v*.*.*-*']
     paths:
       - .github/workflows/build-libplacebo-windows-shared.yml
       - scripts/**
+      - linux/**
       - vcpkg.json
 
 permissions:
-  actions: write
   contents: read
 
-defaults:
-  run:
-    shell: pwsh
-
 jobs:
+  versions:
+    runs-on: ubuntu-26.04
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+      published_at: ${{ steps.upstream.outputs.published_at }}
+      libdovi: ${{ steps.upstream.outputs.libdovi }}
+      vcpkg: ${{ steps.upstream.outputs.vcpkg }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Resolve upstream releases and vcpkg baseline once
+        id: upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          upstream=latest
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]{8}$ ]]
+            upstream="tags/${GITHUB_REF_NAME%-*}"
+          fi
+          release=$(gh api "repos/haasn/libplacebo/releases/$upstream")
+          tag=$(jq -er .tag_name <<< "$release")
+          published=$(jq -er .published_at <<< "$release")
+          dovi=$(git ls-remote --tags --refs https://github.com/quietvoid/dovi_tool.git |
+            sed -nE 's|^.*refs/tags/(libdovi-[0-9]+\.[0-9]+\.[0-9]+)$|\1|p' | sort -V | tail -1)
+          baseline=$(jq -er '."builtin-baseline"' vcpkg.json)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -n $dovi && $baseline =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "tag=$tag"
+            echo "published_at=$published"
+            echo "libdovi=$dovi"
+            echo "vcpkg=$baseline"
+          } >> "$GITHUB_OUTPUT"
+
   build:
-    runs-on: windows-2025
+    needs: versions
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            triplet: x64-windows-static
+          - os: ubuntu-26.04
+            triplet: x64-linux-release
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
     env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-      PROJECT_VCPKG_ROOT: ${{ github.workspace }}\vcpkg
-      PROJECT_VCPKG_INSTALLED_ROOT: ${{ github.workspace }}\vcpkg_installed
-      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
-      VCPKG_DEFAULT_TRIPLET: x64-windows-static
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      VCPKG_INSTALLED_ROOT: ${{ github.workspace }}/vcpkg_installed
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/vcpkg/downloads
+      VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
       VCPKG_DISABLE_METRICS: 1
-      CARGO_HOME: ${{ github.workspace }}\.cargo-home
-      LIBDOVI_CARGO_TARGET_DIR: ${{ github.workspace }}\.cargo-target\libdovi
+      CARGO_HOME: ${{ github.workspace }}/.cargo-home
+      LIBDOVI_CARGO_TARGET_DIR: ${{ github.workspace }}/.cargo-target/libdovi
+      RELEASE_TAG: ${{ needs.versions.outputs.tag }}
+      RELEASE_DATE: ${{ needs.versions.outputs.published_at }}
 
     steps:
       - name: Checkout workflow repository
         uses: actions/checkout@v6
 
       - name: Set up Python
+        if: runner.os == 'Windows'
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Set up Rust
+        if: runner.os == 'Windows'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Prepare local tool paths
+      - name: Prepare Windows tool paths
+        if: runner.os == 'Windows'
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:CARGO_HOME\bin" | Out-Null
-          New-Item -ItemType Directory -Force -Path "$env:PROJECT_VCPKG_INSTALLED_ROOT" | Out-Null
-          New-Item -ItemType Directory -Force -Path "$env:LIBDOVI_CARGO_TARGET_DIR" | Out-Null
-          "$env:CARGO_HOME\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          New-Item -ItemType Directory -Force -Path "$env:CARGO_HOME/bin" | Out-Null
+          "$env:CARGO_HOME/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Set up MSVC environment
+        if: runner.os == 'Windows'
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           if (-not (Test-Path $vswhere)) {
@@ -112,59 +162,42 @@ jobs:
           }
 
       - name: Install Meson and Ninja
+        if: runner.os == 'Windows'
         run: |
           python -m pip install --upgrade pip
           python -m pip install meson ninja
 
-      - name: Resolve latest libplacebo release
-        id: libplacebo_release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          $release = Invoke-RestMethod -Headers @{
-            "Authorization" = "Bearer $env:GH_TOKEN"
-            "Accept" = "application/vnd.github+json"
-            "X-GitHub-Api-Version" = "2022-11-28"
-          } -Uri "https://api.github.com/repos/haasn/libplacebo/releases/latest"
-
-          "tag=$($release.tag_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "published_at=$($release.published_at)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21 libstdc++-15-dev cargo cargo-c rustc \
+            cmake meson ninja-build pkgconf libx11-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev
+          # Use the distribution's Rust toolchain and its matching runtime notices.
+          echo /usr/bin >> "$GITHUB_PATH"
+          {
+            echo CC=clang-21
+            echo CXX=clang++-21
+            echo VCPKG_MAX_CONCURRENCY=3
+            echo VCPKG_FORCE_SYSTEM_BINARIES=1
+            echo VCPKG_BINARY_SOURCES=clear
+          } >> "$GITHUB_ENV"
 
       - name: Checkout libplacebo source
         uses: actions/checkout@v6
         with:
           repository: haasn/libplacebo
-          ref: ${{ steps.libplacebo_release.outputs.tag }}
+          ref: ${{ needs.versions.outputs.tag }}
           path: libplacebo-src
           fetch-depth: 1
           submodules: recursive
-
-      - name: Resolve latest libdovi tag
-        id: libdovi_release
-        run: |
-          $refs = git ls-remote --tags --refs https://github.com/quietvoid/dovi_tool.git
-
-          $versions = foreach ($line in $refs) {
-            if ($line -match 'refs/tags/libdovi-(\d+\.\d+\.\d+)$') {
-              [PSCustomObject]@{
-                Tag = "libdovi-$($Matches[1])"
-                Version = [version]$Matches[1]
-              }
-            }
-          }
-
-          $latest = $versions | Sort-Object Version -Descending | Select-Object -First 1
-          if ($null -eq $latest) {
-            throw "Could not resolve the latest libdovi tag from quietvoid/dovi_tool."
-          }
-
-          "tag=$($latest.Tag)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Checkout libdovi source
         uses: actions/checkout@v6
         with:
           repository: quietvoid/dovi_tool
-          ref: ${{ steps.libdovi_release.outputs.tag }}
+          ref: ${{ needs.versions.outputs.libdovi }}
           path: libdovi-src
           fetch-depth: 1
 
@@ -172,57 +205,46 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: microsoft/vcpkg
-          ref: 4b77da7fed37817f124936239197833469f1b9a8
+          ref: ${{ needs.versions.outputs.vcpkg }}
           path: vcpkg
           fetch-depth: 1
 
-      - name: Restore Rust cache
-        id: rust_cache_restore
-        uses: actions/cache/restore@v5
+      - name: Cache Rust dependencies
+        uses: actions/cache@v5
         with:
           path: |
-            ${{ env.CARGO_HOME }}\bin
-            ${{ env.CARGO_HOME }}\registry
-            ${{ env.CARGO_HOME }}\git
+            ${{ env.CARGO_HOME }}/bin
+            ${{ env.CARGO_HOME }}/registry
+            ${{ env.CARGO_HOME }}/git
             ${{ env.LIBDOVI_CARGO_TARGET_DIR }}
-          key: rust-windows-2022-libdovi-${{ steps.libdovi_release.outputs.tag }}-${{ hashFiles('libdovi-src/dolby_vision/Cargo.lock', '.github/workflows/build-libplacebo-windows-shared.yml') }}
-          restore-keys: |
-            rust-windows-2022-libdovi-${{ steps.libdovi_release.outputs.tag }}-
-            rust-windows-2022-libdovi-
+          key: rust-${{ matrix.os }}-${{ needs.versions.outputs.libdovi }}-${{ hashFiles('libdovi-src/dolby_vision/Cargo.lock', 'scripts/build-libplacebo.ps1') }}
 
-      - name: Restore vcpkg downloads cache
-        id: vcpkg_downloads_cache_restore
-        uses: actions/cache/restore@v5
+      - name: Cache vcpkg libraries with their source archives
+        uses: actions/cache@v5
         with:
-          path: ${{ env.PROJECT_VCPKG_ROOT }}\downloads
-          key: vcpkg-downloads-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: |
-            vcpkg-downloads-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-
-            vcpkg-downloads-windows-2022-
-
-      - name: Restore installed dependency cache
-        id: vcpkg_installed_cache_restore
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ env.PROJECT_VCPKG_INSTALLED_ROOT }}
-          key: vcpkg-installed-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-${{ steps.libdovi_release.outputs.tag }}-${{ hashFiles('vcpkg.json', '.github/workflows/build-libplacebo-windows-shared.yml', 'scripts/build-libplacebo.ps1') }}
-          restore-keys: |
-            vcpkg-installed-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-${{ steps.libdovi_release.outputs.tag }}-
-            vcpkg-installed-windows-2022-${{ env.VCPKG_DEFAULT_TRIPLET }}-
+          path: |
+            ${{ env.VCPKG_ROOT }}/downloads
+            ${{ env.VCPKG_INSTALLED_ROOT }}
+          key: vcpkg-${{ matrix.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', '.github/workflows/build-libplacebo-windows-shared.yml') }}
 
       - name: Bootstrap vcpkg
         run: |
-          & "$env:PROJECT_VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          if ($IsWindows) {
+            & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          } else {
+            bash "$env:VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          }
 
       - name: Install vcpkg dependencies
         run: |
-          & "$env:PROJECT_VCPKG_ROOT\vcpkg.exe" install `
+          # Keep the downloads needed by the dependency source archive.
+          & "$env:VCPKG_ROOT/vcpkg" install --clean-buildtrees-after-build --clean-packages-after-build `
             --triplet "$env:VCPKG_DEFAULT_TRIPLET" `
-            --clean-after-build `
             --x-manifest-root "$env:GITHUB_WORKSPACE" `
-            --x-install-root "$env:PROJECT_VCPKG_INSTALLED_ROOT"
+            --x-install-root "$env:VCPKG_INSTALLED_ROOT"
 
       - name: Install cargo-c
+        if: runner.os == 'Windows'
         run: |
           if (-not (Get-Command cargo-cinstall -ErrorAction SilentlyContinue)) {
             cargo install cargo-c --locked
@@ -232,20 +254,21 @@ jobs:
 
       - name: Build and package libplacebo
         run: |
-          & "$env:GITHUB_WORKSPACE\scripts\build-libplacebo.ps1" `
-            -SourceDir "$env:GITHUB_WORKSPACE\libplacebo-src" `
-            -LibdoviSourceDir "$env:GITHUB_WORKSPACE\libdovi-src" `
+          & "$env:GITHUB_WORKSPACE/scripts/build-libplacebo.ps1" `
+            -SourceDir "$env:GITHUB_WORKSPACE/libplacebo-src" `
+            -LibdoviSourceDir "$env:GITHUB_WORKSPACE/libdovi-src" `
             -LibdoviCargoTargetDir "$env:LIBDOVI_CARGO_TARGET_DIR" `
-            -BuildDir "$env:GITHUB_WORKSPACE\out\build" `
-            -InstallDir "$env:GITHUB_WORKSPACE\out\install" `
-            -ArtifactsDir "$env:GITHUB_WORKSPACE\out\artifacts" `
-            -VcpkgRoot "$env:PROJECT_VCPKG_ROOT" `
-            -VcpkgInstalledRoot "$env:PROJECT_VCPKG_INSTALLED_ROOT" `
+            -BuildDir "$env:GITHUB_WORKSPACE/out/build" `
+            -InstallDir "$env:GITHUB_WORKSPACE/out/install" `
+            -ArtifactsDir "$env:GITHUB_WORKSPACE/out/artifacts" `
+            -VcpkgRoot "$env:VCPKG_ROOT" `
+            -VcpkgInstalledRoot "$env:VCPKG_INSTALLED_ROOT" `
             -Triplet "$env:VCPKG_DEFAULT_TRIPLET" `
-            -ReleaseTag "${{ steps.libplacebo_release.outputs.tag }}" `
-            -ReleaseDate "${{ steps.libplacebo_release.outputs.published_at }}"
+            -ReleaseTag "$env:RELEASE_TAG" `
+            -ReleaseDate "$env:RELEASE_DATE"
 
       - name: Verify D3D11 pass creation with WARP
+        if: runner.os == 'Windows'
         run: |
           $install = Join-Path $env:GITHUB_WORKSPACE 'out/install'
           $smoke = Join-Path $install 'bin/test-d3d11-pass.exe'
@@ -256,70 +279,76 @@ jobs:
 
       - name: Print version report
         run: |
-          Get-Content "$env:GITHUB_WORKSPACE\out\artifacts\dependency-versions.txt"
-          @"
-          ```text
-          $(Get-Content "$env:GITHUB_WORKSPACE\out\artifacts\dependency-versions.txt" -Raw)
-          ```
-          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-
-      - name: Save Rust cache
-        if: ${{ always() && !cancelled() && steps.rust_cache_restore.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            ${{ env.CARGO_HOME }}\bin
-            ${{ env.CARGO_HOME }}\registry
-            ${{ env.CARGO_HOME }}\git
-            ${{ env.LIBDOVI_CARGO_TARGET_DIR }}
-          key: ${{ steps.rust_cache_restore.outputs.cache-primary-key }}
-
-      - name: Save vcpkg downloads cache
-        if: ${{ always() && !cancelled() && steps.vcpkg_downloads_cache_restore.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ env.PROJECT_VCPKG_ROOT }}\downloads
-          key: ${{ steps.vcpkg_downloads_cache_restore.outputs.cache-primary-key }}
-
-      - name: Save installed dependency cache
-        if: ${{ always() && !cancelled() && steps.vcpkg_installed_cache_restore.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ env.PROJECT_VCPKG_INSTALLED_ROOT }}
-          key: ${{ steps.vcpkg_installed_cache_restore.outputs.cache-primary-key }}
+          $report = Get-Content "$env:GITHUB_WORKSPACE/out/artifacts/dependency-versions.txt" -Raw
+          Write-Host $report
+          @('```text', $report, '```') | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
 
       - name: Upload binary zip
+        if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: libplacebo-binary
-          path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-binary.zip
+          path: out/artifacts/libplacebo-${{ needs.versions.outputs.tag }}-windows-x64-clangcl-binary.zip
           if-no-files-found: error
 
       - name: Upload debug zip
+        if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: libplacebo-debug
-          path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-debug.zip
+          path: out/artifacts/libplacebo-${{ needs.versions.outputs.tag }}-windows-x64-clangcl-debug.zip
           if-no-files-found: error
 
-      # - name: Upload demo-config zip
-      #   uses: actions/upload-artifact@v7
-      #   with:
-      #     name: libplacebo-demo-config
-      #     path: out/artifacts/libplacebo-${{ steps.libplacebo_release.outputs.tag }}-windows-x64-clangcl-demo-config.zip
-      #     if-no-files-found: error
-
-      # - name: Upload version report
-      #   uses: actions/upload-artifact@v7
-      #   with:
-      #     name: libplacebo-version-report
-      #     path: out/artifacts/dependency-versions.txt
-      #     if-no-files-found: error
+      - name: Upload Linux archives
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: libplacebo-linux-x86_64
+          path: |
+            out/artifacts/libplacebo-*.tar.gz
+            out/artifacts/libplacebo-*.sha256
+          if-no-files-found: error
 
       - name: Upload meson logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: libplacebo-meson-logs
+          name: libplacebo-meson-logs-${{ matrix.os }}
           path: out/build/meson-logs
           if-no-files-found: warn
+
+  release:
+    needs: [versions, build]
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: libplacebo-*
+          merge-multiple: true
+      - name: Publish Windows and Linux together
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.versions.outputs.tag }}
+        run: |
+          files=(
+            "libplacebo-$TAG-windows-x64-clangcl-"{binary,debug}.zip
+            "libplacebo-$TAG-linux-x86_64"{,-dependency-sources}.tar.gz
+          )
+          sha256sum "${files[@]}" > SHA256SUMS
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            release="$GITHUB_REF_NAME"
+            target=(--verify-tag)
+          else
+            release="$TAG-$(date -u +%Y%m%d)"
+            target=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$release" "${target[@]}" --title "$release" \
+            --notes "libplacebo $TAG for Windows and Linux x86-64" \
+            "${files[@]}" SHA256SUMS
