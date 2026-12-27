@@ -182,8 +182,10 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-21 libstdc++-15-dev cargo cargo-c rustc \
+          # Prebuilt amd64v3 runtimes can execute AVX during library initialization, even with -march=x86-64.
+          apt=(sudo apt-get -o APT::Architecture-Variants=amd64v1)
+          "${apt[@]}" update
+          "${apt[@]}" install -y --no-install-recommends clang-21 libgcc-15-dev libstdc++-15-dev cargo cargo-c rustc \
             cmake meson ninja-build pkgconf libgl-dev libx11-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev
           # Use the distribution's Rust toolchain and its matching runtime notices.
           echo /usr/bin >> "$GITHUB_PATH"
@@ -228,7 +230,7 @@ jobs:
             ${{ env.CARGO_HOME }}/registry
             ${{ env.CARGO_HOME }}/git
             ${{ env.LIBDOVI_CARGO_TARGET_DIR }}
-          key: rust-${{ matrix.os }}-${{ needs.versions.outputs.libdovi }}-${{ hashFiles('libdovi-src/dolby_vision/Cargo.lock', 'scripts/build-libplacebo.ps1') }}
+          key: rust-${{ matrix.os }}-${{ needs.versions.outputs.libdovi }}-${{ hashFiles('libdovi-src/dolby_vision/Cargo.lock', 'scripts/build-libplacebo.ps1', '.github/workflows/build-libplacebo-windows-shared.yml') }}
 
       - name: Cache vcpkg libraries with their source archives
         uses: actions/cache@v5
