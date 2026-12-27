@@ -7,6 +7,9 @@ on:
         description: Publish both platforms in one release from master
         type: boolean
         default: false
+      release_tag:
+        description: Existing release tag to rebuild with this workflow (optional)
+        type: string
   push:
     branches: [master]
     tags: ['v*.*.*-*']
@@ -19,16 +22,23 @@ on:
 permissions:
   contents: read
 
+env:
+  RELEASE_REF: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+
 jobs:
   versions:
     runs-on: ubuntu-26.04
     outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
       tag: ${{ steps.upstream.outputs.tag }}
       published_at: ${{ steps.upstream.outputs.published_at }}
       libdovi: ${{ steps.upstream.outputs.libdovi }}
       vcpkg: ${{ steps.upstream.outputs.vcpkg }}
     steps:
       - uses: actions/checkout@v6
+        id: checkout
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
       - name: Resolve upstream releases and vcpkg baseline once
         id: upstream
         shell: bash
@@ -36,9 +46,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           upstream=latest
-          if [[ $GITHUB_REF_TYPE == tag ]]; then
-            [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]{8}$ ]]
-            upstream="tags/${GITHUB_REF_NAME%-*}"
+          if [[ -n $RELEASE_REF ]]; then
+            [[ $RELEASE_REF =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]{8}$ ]]
+            upstream="tags/${RELEASE_REF%-*}"
           fi
           release=$(gh api "repos/haasn/libplacebo/releases/$upstream")
           tag=$(jq -er .tag_name <<< "$release")
@@ -72,7 +82,6 @@ jobs:
     env:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
       VCPKG_INSTALLED_ROOT: ${{ github.workspace }}/vcpkg_installed
-      VCPKG_DOWNLOADS: ${{ github.workspace }}/vcpkg/downloads
       VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
       VCPKG_DISABLE_METRICS: 1
       CARGO_HOME: ${{ github.workspace }}/.cargo-home
@@ -81,8 +90,10 @@ jobs:
       RELEASE_DATE: ${{ needs.versions.outputs.published_at }}
 
     steps:
-      - name: Checkout workflow repository
+      - name: Checkout build scripts
         uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.versions.outputs.commit }}
 
       - name: Set up Python
         if: runner.os == 'Windows'
@@ -342,8 +353,8 @@ jobs:
             "libplacebo-$TAG-linux-x86_64"{,-dependency-sources}.tar.gz
           )
           sha256sum "${files[@]}" > SHA256SUMS
-          if [[ $GITHUB_REF_TYPE == tag ]]; then
-            release="$GITHUB_REF_NAME"
+          if [[ -n $RELEASE_REF ]]; then
+            release="$RELEASE_REF"
             target=(--verify-tag)
           else
             release="$TAG-$(date -u +%Y%m%d)"
