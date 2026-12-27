@@ -182,10 +182,10 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          # Prebuilt amd64v3 runtimes can execute AVX during library initialization, even with -march=x86-64.
+          # amd64v3 startup objects and static runtimes can require AVX even with -march=x86-64.
           apt=(sudo apt-get -o APT::Architecture-Variants=amd64v1)
           "${apt[@]}" update
-          "${apt[@]}" install -y --no-install-recommends clang-21 libgcc-15-dev libstdc++-15-dev cargo cargo-c rustc \
+          "${apt[@]}" install -y --no-install-recommends clang-21 libc6-dev libgcc-15-dev libstdc++-15-dev cargo cargo-c rustc \
             cmake meson ninja-build pkgconf libgl-dev libx11-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev
           # Use the distribution's Rust toolchain and its matching runtime notices.
           echo /usr/bin >> "$GITHUB_PATH"

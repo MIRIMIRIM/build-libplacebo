@@ -3,7 +3,7 @@
 Use Ubuntu 26.04 with PowerShell 7, Clang 21, CMake, Ninja, Meson, Python 3,
 pkgconf, Rust, cargo-c, `libgl-dev` and GLFW's X11 development headers. For
 baseline x86-64, pass `-o APT::Architecture-Variants=amd64v1` to `apt-get update`
-and `apt-get install` when installing `libgcc-15-dev`, `libstdc++-15-dev` and Rust.
+and `apt-get install` for `libc6-dev`, `libgcc-15-dev`, `libstdc++-15-dev` and Rust.
 Set `VCPKG_ROOT` to a bootstrapped vcpkg checkout at the manifest baseline.
 To match Windows `v7.387.0-20261227`, run from the repository root.
 
