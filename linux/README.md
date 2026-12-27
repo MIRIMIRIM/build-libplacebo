@@ -1,9 +1,9 @@
 # Linux x86-64 Release
 
 Use Ubuntu 26.04 with PowerShell 7, Clang 21, CMake, Ninja, Meson, Python 3,
-pkgconf, Rust, cargo-c and GLFW's X11 development headers. Set `VCPKG_ROOT` to
-a bootstrapped vcpkg checkout at the manifest baseline. To match the Windows
-release `v7.387.0-20261220`, run from the repository root.
+pkgconf, Rust, cargo-c, `libgl-dev` and GLFW's X11 development headers. Set
+`VCPKG_ROOT` to a bootstrapped vcpkg checkout at the manifest baseline.
+To match Windows `v7.387.0-20261220`, run from the repository root.
 
 ```sh
 out=$(mktemp -d)

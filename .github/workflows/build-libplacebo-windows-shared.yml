@@ -184,7 +184,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-21 libstdc++-15-dev cargo cargo-c rustc \
-            cmake meson ninja-build pkgconf libx11-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev
+            cmake meson ninja-build pkgconf libgl-dev libx11-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev
           # Use the distribution's Rust toolchain and its matching runtime notices.
           echo /usr/bin >> "$GITHUB_PATH"
           {
