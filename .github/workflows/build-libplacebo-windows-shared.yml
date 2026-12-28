@@ -182,16 +182,20 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          # amd64v3 startup objects and static runtimes can require AVX even with -march=x86-64.
+          # libdovi still links the distribution's Rust standard library.
           apt=(sudo apt-get -o APT::Architecture-Variants=amd64v1)
           "${apt[@]}" update
-          "${apt[@]}" install -y --no-install-recommends clang-21 libc6-dev libgcc-15-dev libstdc++-15-dev cargo cargo-c rustc \
+          "${apt[@]}" install -y --no-install-recommends cargo cargo-c rustc binutils \
             cmake meson ninja-build pkgconf libgl-dev libx11-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev
-          # Use the distribution's Rust toolchain and its matching runtime notices.
+          root="$RUNNER_TEMP/xclang"
+          bash linux/setup-xclang.sh "$root"
           echo /usr/bin >> "$GITHUB_PATH"
+          echo "$root/bin" >> "$GITHUB_PATH"
           {
-            echo CC=clang-21
-            echo CXX=clang++-21
+            echo "XCLANG_ROOT=$root"
+            echo "CC=$root/bin/clang"
+            echo "CXX=$root/bin/clang++"
+            echo "VCPKG_OVERLAY_TRIPLETS=$GITHUB_WORKSPACE/linux"
             echo VCPKG_MAX_CONCURRENCY=3
             echo VCPKG_FORCE_SYSTEM_BINARIES=1
             echo VCPKG_BINARY_SOURCES=clear
@@ -238,7 +242,7 @@ jobs:
           path: |
             ${{ env.VCPKG_ROOT }}/downloads
             ${{ env.VCPKG_INSTALLED_ROOT }}
-          key: vcpkg-${{ matrix.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', '.github/workflows/build-libplacebo-windows-shared.yml') }}
+          key: vcpkg-${{ matrix.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', 'linux/setup-xclang.sh', 'linux/*.cmake', '.github/workflows/build-libplacebo-windows-shared.yml') }}
 
       - name: Bootstrap vcpkg
         run: |
@@ -312,14 +316,20 @@ jobs:
           path: out/artifacts/libplacebo-${{ needs.versions.outputs.tag }}-windows-x64-clangcl-debug.zip
           if-no-files-found: error
 
-      - name: Upload Linux archives
+      - name: Upload Linux binary archive
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
-          name: libplacebo-linux-x86_64
-          path: |
-            out/artifacts/libplacebo-*.tar.gz
-            out/artifacts/libplacebo-*.sha256
+          name: libplacebo-linux-binary
+          path: out/artifacts/libplacebo-${{ needs.versions.outputs.tag }}-linux-x86_64-binary.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Linux debug archive
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: libplacebo-linux-debug
+          path: out/artifacts/libplacebo-${{ needs.versions.outputs.tag }}-linux-x86_64-debug.tar.gz
           if-no-files-found: error
 
       - name: Upload meson logs on failure
@@ -352,7 +362,7 @@ jobs:
         run: |
           files=(
             "libplacebo-$TAG-windows-x64-clangcl-"{binary,debug}.zip
-            "libplacebo-$TAG-linux-x86_64"{,-dependency-sources}.tar.gz
+            "libplacebo-$TAG-linux-x86_64-"{binary,debug}.tar.gz
           )
           sha256sum "${files[@]}" > SHA256SUMS
           if [[ -n $RELEASE_REF ]]; then

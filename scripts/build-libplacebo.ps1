@@ -519,8 +519,9 @@ if ($IsLinux) {
     $LibdoviSourceDir = "$InstallDir/upstream/dovi_tool"
     $libdoviPrefix = "$InstallDir/dovi"
     $env:GIT_CEILING_DIRECTORIES = "$InstallDir/upstream"
-    $env:CC = 'clang-21'
-    $env:CXX = 'clang++-21'
+    if (-not $env:XCLANG_ROOT) { throw 'Set XCLANG_ROOT to the Linux xclang installation.' }
+    $env:CC = "$env:XCLANG_ROOT/bin/clang"
+    $env:CXX = "$env:XCLANG_ROOT/bin/clang++"
     if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $HOME '.cargo' }
     $env:PKG_CONFIG_PATH = $null
     $env:LD_LIBRARY_PATH = $null
@@ -529,7 +530,7 @@ if ($IsLinux) {
     # xxHash adds the vcpkg include directory. Keep the bundled Vulkan headers
     # ahead of it so they match the bundled vk.xml used to generate code.
     $relativeSource = [IO.Path]::GetRelativePath($BuildDir, $SourceDir)
-    $env:CFLAGS = "-march=x86-64 -fPIC -ffile-prefix-map=$relativeSource=../libplacebo -isystem $vcpkgInstalledDir/include"
+    $env:CFLAGS = "-march=x86-64 -fPIC -g -ffile-prefix-map=$relativeSource=../libplacebo -isystem $vcpkgInstalledDir/include"
     $env:CXXFLAGS = $env:CFLAGS
     $env:LDFLAGS = "-L$vcpkgInstalledDir/lib"
     $env:LIBRARY_PATH = "$vcpkgInstalledDir/lib"
@@ -663,7 +664,7 @@ $versionLines = @(
     "triplet: $Triplet",
     "meson: $(Get-CommandVersion -FilePath 'meson')",
     "ninja: $(Get-CommandVersion -FilePath 'ninja')",
-    "$($env:CC): $(Get-CommandVersion -FilePath $env:CC)",
+    $(if ($IsLinux) { Get-CommandVersion -FilePath "$env:XCLANG_ROOT/bin/xclang" } else { "$($env:CC): $(Get-CommandVersion -FilePath $env:CC)" }),
     "rustc: $(Get-CommandVersion -FilePath 'rustc')",
     "cargo: $(Get-CommandVersion -FilePath 'cargo')",
     "cargo-cinstall: $(Get-CommandVersion -FilePath 'cargo-cinstall')",
