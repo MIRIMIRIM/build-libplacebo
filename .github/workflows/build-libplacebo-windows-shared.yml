@@ -11,7 +11,7 @@ on:
         description: Existing release tag to rebuild with this workflow (optional)
         type: string
   push:
-    branches: [master]
+    branches: [master, exp]
     tags: ['v*.*.*-*']
     paths:
       - .github/workflows/build-libplacebo-windows-shared.yml

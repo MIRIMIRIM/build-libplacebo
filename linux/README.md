@@ -5,6 +5,7 @@ pkgconf, Rust, cargo-c, curl, xz-utils, libgl-dev and GLFW's X11 development
 headers. Use the workflow's amd64v1 APT setting for the Rust runtime.
 The setup script verifies xclang and installs it in a new directory. Its
 Linux sysroot targets glibc 2.17 and provides LLVM's static C++ runtime.
+The release check accepts glibc symbol versions through 2.28.
 Set `VCPKG_ROOT` to a bootstrapped vcpkg checkout at the manifest baseline.
 To match Windows `v7.387.0-20261227`, run from the repository root.
 

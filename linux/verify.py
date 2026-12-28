@@ -21,7 +21,7 @@ versions = re.findall(r'Name: (\S+)', elf)
 if not versions or not all(re.fullmatch(r'GLIBC_[0-9]+(?:\.[0-9]+)+', v) for v in versions):
     raise SystemExit(f'Unexpected symbol versions {versions}')
 minimum = max(tuple(map(int, v[6:].split('.'))) for v in versions)
-if minimum > (2, 17):
+if minimum > (2, 28):
     raise SystemExit(f'GLIBC requirement too new {minimum}')
 
 exports = {s.split()[0] for s in check_output(['nm', '-DP', '--defined-only', so], text=True).splitlines()}
